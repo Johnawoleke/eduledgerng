@@ -77,6 +77,24 @@ payment, so the dataset stays reusable.
    pupils who still have a `default_pin`, so a pupil who has set their own
    password is never re-sent a dead one.
 
+   **The class list is the other half of this, and the one a school asks for
+   first**
+   (`generateClassList.ts`): a page per class of every pupil's full name and id,
+   in ladder order, printed from the roster or the "More" menu. It is NOT the
+   slips. The other three carry a temporary password, so all three cover only
+   pupils who still have one — and a pupil who has set their own password is
+   exactly the pupil who then rings the office having forgotten their id. This
+   list has everyone on it and no password at all, so it can be photocopied,
+   pinned up, or read down the phone. Keep it that way: the moment it carries a
+   credential it stops being something a school can leave on a noticeboard.
+
+   **`parent_email` is optional everywhere and must stay optional.** Most
+   Nigerian primary schools do not hold one. The roster upload has always
+   accepted rows without it, but the Add Student dialog required it until
+   2026-09-06 — a wall in front of the first thing a school does, and the
+   founder hit it. A student with no email gets their login on a slip or the
+   class list, and `create-payment` synthesises a receipt address.
+
    `students.pin` is a **bcrypt digest**, hashed on write by the `hash_student_pin` trigger (migration 20260803110000) — so callers still assign a plaintext value and the database stores the hash, and nothing outside `verify_student_pin` can check a password. `students.default_pin` holds the plaintext one-time temporary password the school issued (so an owner can read it back and hand it over) and is set to NULL the moment the student sets their own.
 
    On success `student-auth` mints an **opaque session token** (32 random bytes; only its SHA-256 digest is stored, in `student_sessions`, which has RLS on and no policies). `src/lib/schoolContext.tsx` keeps it under `pity_session` with its expiry. Every later privileged call — dashboard refresh, checkout — carries the token, NOT the password. Do not reintroduce password re-sending: the old scheme kept the student's password in localStorage forever with nothing to revoke.

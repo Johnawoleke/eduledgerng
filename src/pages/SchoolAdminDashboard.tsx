@@ -42,7 +42,8 @@ import {
   ArchiveRestore,
   ChevronsUp,
   MoreHorizontal,
-  ArrowUpDown, ArrowUp
+  ArrowUpDown, ArrowUp,
+  Printer
 } from "lucide-react";
 import { generateReceiptPdf, parsePaymentItems } from "@/lib/generateReceiptPdf";
 import { buildStatement, statementToCsv } from "@/lib/studentStatement";
@@ -56,6 +57,7 @@ import {
 import { createSessionWithTerms, ensureSessionHasTerms } from "@/lib/academicSessions";
 import { schoolPrefix, nextStudentIds } from "@/lib/studentIds";
 import { generateCredentialSlips, slipPageCount } from "@/lib/generateCredentialSlips";
+import { generateClassList, groupByClass } from "@/lib/generateClassList";
 import { sumPaidForFee, countStudentsInClass as countInClass } from "@/lib/fees";
 import { toast } from "sonner";
 import { supabase } from "@/integrations/supabase/client";
@@ -967,9 +969,16 @@ const SchoolAdminDashboard = () => {
       toast.error("Surname, First Name, and Class are required");
       return;
     }
+    // Optional, deliberately, and it has to STAY optional: most Nigerian
+    // primary schools do not hold a parent email, the roster upload has always
+    // accepted rows without one, and a required field here is a wall in front
+    // of the first thing a school does. A student with no email simply gets
+    // their login on a printed slip instead, and create-payment synthesises a
+    // receipt address. Only the format is checked, and only if one was typed.
+    const parentEmail = newParentEmail.trim().toLowerCase();
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!newParentEmail.trim() || !emailRegex.test(newParentEmail.trim())) {
-      toast.error("A valid Parent/Guardian email is required");
+    if (parentEmail && !emailRegex.test(parentEmail)) {
+      toast.error("That Parent/Guardian email doesn't look right. Leave it blank if you don't have one.");
       return;
     }
     setAddingStudent(true);
@@ -994,7 +1003,7 @@ const SchoolAdminDashboard = () => {
       pin: tempPassword,
       default_pin: tempPassword,
       must_change_pin: true,
-      parent_email: newParentEmail.trim().toLowerCase(),
+      parent_email: parentEmail || null,
       status: "active",
     } as any);
 
@@ -1157,6 +1166,40 @@ const SchoolAdminDashboard = () => {
       { schoolName: school?.name || "School", portalUrl: studentPortalUrl() }
     );
     doc.save(`${school?.slug || "school"}-login-slips.pdf`);
+  };
+
+  // The third route, and the one a school asks for first: a plain list of who
+  // is in a class and what their id is, a page per class.
+  //
+  // Slips and emails only carry a TEMPORARY password, so both act on pupils who
+  // still have one. A pupil who has set their own password disappears from both
+  // — and is exactly the pupil who rings the office having forgotten their id.
+  // This list has every pupil on it and no password at all, so it can be
+  // photocopied, pinned up or read down the phone.
+  const printClassList = (only?: string | null) => {
+    const groups = groupByClass(
+      activeStudents.map((s) => ({
+        student_id: s.student_id, name: s.name, class: s.class,
+      })),
+      only && only !== "ALL" ? only : null
+    );
+    if (groups.length === 0) {
+      toast.info(
+        only && only !== "ALL" ? `Nobody in ${only} yet` : "No students on the roster yet",
+        { description: "Add students, or upload a roster, and the list will print." }
+      );
+      return;
+    }
+    // The session names the list without claiming to filter it: the roster is
+    // who is in the school now, not who was charged this term.
+    const doc = generateClassList(groups, {
+      schoolName: school?.name || "School",
+      periodLabel: academicPeriods.isFutureSession
+        ? null
+        : academicPeriods.selectedSession?.name || null,
+    });
+    const scope = only && only !== "ALL" ? only.toLowerCase().replace(/[^a-z0-9]+/g, "-") : "all-classes";
+    doc.save(`${school?.slug || "school"}-class-list-${scope}.pdf`);
   };
 
   const [emailingCreds, setEmailingCreds] = useState(false);
@@ -1982,6 +2025,9 @@ const SchoolAdminDashboard = () => {
               <DropdownMenuItem onClick={downloadStudentTemplate}>
                 <Download className="w-4 h-4 mr-2" /> Download roster template
               </DropdownMenuItem>
+              <DropdownMenuItem onClick={() => printClassList()}>
+                <Printer className="w-4 h-4 mr-2" /> Print class lists (all classes)
+              </DropdownMenuItem>
 
               {/* Reachable long after the upload toast has gone. A school does
                   not hand out 300 logins in the ten seconds it is on screen,
@@ -2147,17 +2193,38 @@ const SchoolAdminDashboard = () => {
                       >
                         All classes {activeStudents.length > 0 && `(${activeStudents.length})`}
                       </Button>
-                      {userRole === "owner" && (
-                        <Button
-                          variant={showArchived ? "default" : "outline"}
-                          size="sm"
-                          className="gap-1.5 shrink-0"
-                          onClick={() => setShowArchived((v) => !v)}
-                        >
-                          <Archive className="w-3.5 h-3.5" />
-                          {showArchived ? `Viewing Archived (${archivedStudents.length})` : `Archived (${archivedStudents.length})`}
-                        </Button>
-                      )}
+                      <div className="flex items-center gap-2">
+                        {/* Where a school looks for it: on the class it is
+                            already looking at, not buried in a menu. */}
+                        {!showArchived && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="gap-1.5 shrink-0"
+                            disabled={academicPeriods.isFutureSession}
+                            onClick={() => printClassList(studentsClassFilter)}
+                            title={
+                              studentsClassFilter === "ALL"
+                                ? "One printable page per class, with every pupil's name and ID"
+                                : `Printable list of ${studentsClassFilter} with names and IDs`
+                            }
+                          >
+                            <Printer className="w-3.5 h-3.5" />
+                            {studentsClassFilter === "ALL" ? "Print class lists" : `Print ${studentsClassFilter} list`}
+                          </Button>
+                        )}
+                        {userRole === "owner" && (
+                          <Button
+                            variant={showArchived ? "default" : "outline"}
+                            size="sm"
+                            className="gap-1.5 shrink-0"
+                            onClick={() => setShowArchived((v) => !v)}
+                          >
+                            <Archive className="w-3.5 h-3.5" />
+                            {showArchived ? `Viewing Archived (${archivedStudents.length})` : `Archived (${archivedStudents.length})`}
+                          </Button>
+                        )}
+                        </div>
                     </div>
 
                     {/* Every class, one wrapping row, in ladder order. This is
@@ -2939,8 +3006,14 @@ const SchoolAdminDashboard = () => {
                 </Select>
               </div>
               <div className="space-y-1">
-                <Label htmlFor="parentEmail">Parent/Guardian Email</Label>
-                <Input id="parentEmail" type="email" placeholder="parent@example.com" value={newParentEmail} onChange={(e) => setNewParentEmail(e.target.value)} required />
+                <Label htmlFor="parentEmail">
+                  Parent/Guardian Email <span className="text-muted-foreground font-normal">(optional)</span>
+                </Label>
+                <Input id="parentEmail" type="email" placeholder="parent@example.com" value={newParentEmail} onChange={(e) => setNewParentEmail(e.target.value)} />
+                <p className="text-xs text-muted-foreground">
+                  Only used to email this student's login and receipts. Leave it blank if the
+                  parent has no email — you can still print their login slip.
+                </p>
               </div>
             </div>
             <DialogFooter>
