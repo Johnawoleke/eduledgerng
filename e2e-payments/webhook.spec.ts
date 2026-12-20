@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import {
   secretsPresent, loginStudent, createPending, readPayment, cleanup,
-  signedWebhook, callFunction, chargeSuccessBody,
+  signedWebhook, callFunction, chargeSuccessBody, dvaChargeSuccessBody,
   type StudentSession, type Pending, type Json,
 } from "./helpers";
 
@@ -64,27 +64,29 @@ suite("the payment webhook, against the deployed staging function", () => {
     });
   });
 
-  describe("a payment for the exact amount", () => {
+  describe("a DVA bank transfer for the exact amount", () => {
     it("settles, and credits exactly what was billed", async () => {
       const p = await fresh();
-      await signedWebhook(chargeSuccessBody(p, p.totalKobo));
+      const psRef = `T-DVA-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      created.push(psRef);
+      await signedWebhook(dvaChargeSuccessBody(p, p.totalKobo, psRef));
 
-      const row = await readPayment(p.reference);
+      const row = await readPayment(psRef);
       expect(row?.status).toBe("success");
       expect(Number(row?.amount)).toBe(p.baseNGN);
       expect(row?.failure_reason).toBeFalsy();
-      // The line item carries the fee id, so reconciliation matches by id and
-      // cannot cross-credit two fees sharing a name.
       expect((row?.items || []).join("|")).toContain(p.feeId);
     });
 
-    it("is idempotent — the webhook and the redirect-verify both firing credits once", async () => {
+    it("is idempotent — replaying the same DVA webhook reference credits once", async () => {
       const p = await fresh();
-      await signedWebhook(chargeSuccessBody(p, p.totalKobo));
-      const first = await readPayment(p.reference);
+      const psRef = `T-DVA-IDEM-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      created.push(psRef);
+      await signedWebhook(dvaChargeSuccessBody(p, p.totalKobo, psRef));
+      const first = await readPayment(psRef);
 
-      await signedWebhook(chargeSuccessBody(p, p.totalKobo));
-      const second = await readPayment(p.reference);
+      await signedWebhook(dvaChargeSuccessBody(p, p.totalKobo, psRef));
+      const second = await readPayment(psRef);
 
       expect(second?.status).toBe("success");
       expect(Number(second?.amount)).toBe(Number(first?.amount));
@@ -92,7 +94,7 @@ suite("the payment webhook, against the deployed staging function", () => {
     });
   });
 
-  describe("a payment for less than we asked", () => {
+  describe("a legacy checkout payment for less than we asked", () => {
     it("credits NOTHING and says why", async () => {
       // The guard that stops a school being told a fee is settled when only
       // part of it arrived.

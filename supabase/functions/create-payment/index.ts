@@ -1,28 +1,43 @@
 // create-payment
 //
-// Gateway-agnostic checkout. Supersedes create-paystack-payment: the provider
-// is chosen by selectGateway() in _shared/gatewayMoney.ts (Paystack), the
-// adapter in _shared/gateways.ts talks to it, and the chosen gateway is written
-// onto the payments row so verify and the webhook route back correctly.
+// Paystack Dedicated Virtual Account (DVA) payment initiation.
 //
-// The money model: the school receives the EXACT fee it set; the platform's 1%
-// and Paystack's charge are added on top and borne by the parent. The 1% is
-// collected inline by the Paystack adapter via transaction_charge with
-// bearer:"subaccount", so it lands in the platform account rather than the
-// school's. Every guard from the original Paystack build is preserved:
-//   - authorised by the student's session token, never a password
-//   - only PUBLISHED fees are payable
-//   - fee ids are deduplicated before pricing
-//   - amounts are matched by fee id, so same-named fees cannot cross-credit
-//   - expected_total_kobo goes in metadata so recording can refuse an underpay
+// The money model:
+//   - Each school's Paystack subaccount carries `percentage_charge: 1.48`, so
+//     the school receives 98.52% of every incoming DVA transfer and EduLedgerNG
+//     keeps 1.48% (from which Paystack deducts its 1% capped-₦300 DVA fee).
+//   - The parent's transfer total is rounded UP to the nearest whole Naira so
+//     schoolSettledKobo(total) >= baseKobo on every fee size (~1.50% flat).
+//   - Each student receives ONE permanent Paystack-Titan NUBAN bound to their
+//     school's subaccount (re-bound automatically if the school changes banks).
+//   - Every guard from earlier builds is preserved:
+//       * authorised by the student's session token, never a password
+//       * only PUBLISHED fees charged in `student_charges` are payable
+//       * fee ids are deduplicated and clamped server-side to what is owed
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { encodeFeeItem, sumPaidForFee } from "../_shared/feeItems.ts";
 import {
-  PLATFORM_FEE_RATE, selectGateway, quoteCheckout,
+  SUBACCOUNT_PERCENTAGE_CHARGE,
+  quoteCheckout,
 } from "../_shared/gatewayMoney.ts";
-import { gatewayFor, settlementKey, resolveBankCode } from "../_shared/gateways.ts";
-import { getSettlement, cacheSettlementAccount, cachedAccountId } from "../_shared/settlement.ts";
+import {
+  paystackSecret,
+  settlementKey,
+  resolveBankCode,
+  createSettlementAccount,
+  ensureSubaccountPercentage,
+  splitStudentName,
+  ensurePaystackCustomer,
+  createDedicatedAccount,
+  updateDedicatedAccountSplit,
+} from "../_shared/gateways.ts";
+import { normalizePhone } from "../_shared/phone.ts";
+import {
+  getSettlement,
+  cacheSettlementAccount,
+  cachedAccountId,
+} from "../_shared/settlement.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -36,42 +51,18 @@ const json = (body: unknown, status = 200) =>
     headers: { ...corsHeaders, "Content-Type": "application/json" },
   });
 
-// Origins the gateway may send a payer back to after checkout.
-// ALLOWED_REDIRECT_ORIGINS is a comma-separated override for new domains.
-const DEFAULT_ORIGINS = [
-  "https://www.eduledgerng.com",
-  "https://eduledgerng.com",
-  "https://eduledgerng.vercel.app",
-  "http://localhost:8080",
-];
-
-/**
- * callback_url arrives in the request body, so it is caller-controlled. Passing
- * it through unchecked makes this an open redirect: the gateway would bounce the
- * payer to any URL the caller names, from the middle of a genuine payment flow.
- * Only our own origins are accepted; anything else falls back to the gateway's
- * configured default rather than failing the payment.
- */
-const safeCallbackUrl = (raw: unknown): string | undefined => {
-  if (typeof raw !== "string" || raw.length === 0 || raw.length >= 500) return undefined;
-  const allowed = (Deno.env.get("ALLOWED_REDIRECT_ORIGINS") ?? "")
-    .split(",").map((s) => s.trim()).filter(Boolean);
-  const origins = allowed.length ? allowed : DEFAULT_ORIGINS;
-  try {
-    const url = new URL(raw);
-    if (url.protocol !== "https:" && url.hostname !== "localhost") return undefined;
-    return origins.includes(url.origin) ? url.toString() : undefined;
-  } catch {
-    return undefined;
-  }
-};
-
 serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
   try {
-    const { school_slug, session_token, fee_payments, session_id, term_id, callback_url } =
-      await req.json();
+    const {
+      school_slug,
+      session_token,
+      fee_payments,
+      session_id,
+      term_id,
+      parent_phone,
+    } = await req.json();
 
     if (!school_slug || !session_token || !fee_payments?.length) {
       return json({ error: "Missing required fields" }, 400);
@@ -84,6 +75,11 @@ serve(async (req) => {
       return json({ error: "Invalid input" }, 400);
     }
 
+    if (!paystackSecret()) {
+      console.error("paystack_dva: PAYSTACK_SECRET_KEY not configured");
+      return json({ error: "Payment provider not configured" }, 500);
+    }
+
     const supabaseAdmin = createClient(
       Deno.env.get("SUPABASE_URL")!,
       Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!
@@ -92,7 +88,7 @@ serve(async (req) => {
     // --- School + student ---------------------------------------------------
     const { data: school } = await supabaseAdmin
       .from("schools")
-      .select("id, name, slug, settings")
+      .select("id, name, slug")
       .eq("slug", school_slug)
       .maybeSingle();
     if (!school) return json({ error: "School not found" }, 404);
@@ -113,18 +109,6 @@ serve(async (req) => {
     }
 
     // --- Validate against what this student was actually CHARGED ------------
-    //
-    // The ledger (student_charges), not class_fees matched by the student's
-    // current class. Two consequences that matter:
-    //
-    //   * a charge from ANY period is payable, so a parent can clear last
-    //     term's debt from the current screen;
-    //   * how much is already paid is summed across ALL periods, matched by fee
-    //     id. Period-filtering that lookup is what made an arrears payment look
-    //     like it credited the wrong term.
-    //
-    // A charge only exists because the fee was published (migration
-    // 20260818120000), so the charge IS the authorisation to pay.
     const requestedIds = Array.from(
       new Set(
         (fee_payments as { fee_item_id?: unknown }[])
@@ -140,8 +124,6 @@ serve(async (req) => {
       .eq("student_id", student.id)
       .in("class_fee_id", requestedIds);
 
-    // The charge records the class it was raised under; the display name lives
-    // on the fee. status is re-checked as defence in depth.
     const { data: feeRows } = await supabaseAdmin
       .from("class_fees")
       .select("id, name, status")
@@ -150,12 +132,11 @@ serve(async (req) => {
       (feeRows || []).map((f: { id: string; name: string; status: string }) => [f.id, f])
     );
 
-    // Every settled payment this student has ever made. sumPaidForFee matches by
-    // fee id, so no period filter belongs here.
     const { data: existingPayments } = await supabaseAdmin
       .from("payments")
-      .select("items, status")
-      .eq("student_id", student.id);
+      .select("id, reference, items, status, expected_total_kobo, gateway, date")
+      .eq("student_id", student.id)
+      .order("date", { ascending: false });
 
     const settledPayments = (existingPayments || []).filter(
       (p: { status?: string | null }) => p.status !== "pending" && p.status !== "failed"
@@ -177,7 +158,7 @@ serve(async (req) => {
       const charge = (charges || []).find(
         (c: { class_fee_id: string }) => c.class_fee_id === feeId
       );
-      if (!charge) continue; // never charged to this student
+      if (!charge) continue;
       const fee = feeById.get(feeId);
       if (!fee || fee.status !== "published") continue;
 
@@ -186,7 +167,7 @@ serve(async (req) => {
         sumPaidForFee(settledPayments, { id: feeId, name: fee.name }),
         owed
       );
-      const payAmount = Math.min(requested, owed - totalPaid);
+      const payAmount = Math.min(requested, Math.round((owed - totalPaid) * 100) / 100);
       if (payAmount <= 0) continue;
 
       baseAmountNGN += payAmount;
@@ -194,13 +175,12 @@ serve(async (req) => {
       paidPeriods.push({ session_id: charge.session_id, term_id: charge.term_id });
     }
 
-    // Stamp the payment with the period of the charges it settles, NOT the
-    // period the dashboard happened to be showing. Paying last term's debt from
-    // this term's screen has to land on last term, or the old term stays open
-    // and this one shows a credit nobody can account for. When one payment
-    // spans several periods no single stamp is right, so it falls back to where
-    // the payment was initiated — the per-fee credit is unaffected either way,
-    // because reconciliation matches on fee id, not on the period.
+    baseAmountNGN = Math.round(baseAmountNGN * 100) / 100;
+    if (baseAmountNGN <= 0) return json({ error: "No valid payments" }, 400);
+
+    const quote = quoteCheckout(baseAmountNGN);
+    if (quote.baseKobo < 100) return json({ error: "The minimum payment is ₦1." }, 400);
+
     const distinctPeriods = Array.from(
       new Set(paidPeriods.map((p) => `${p.session_id ?? ""}|${p.term_id ?? ""}`))
     );
@@ -208,148 +188,290 @@ serve(async (req) => {
     const paymentSessionId = singlePeriod ? singlePeriod.session_id : session_id || null;
     const paymentTermId = singlePeriod ? singlePeriod.term_id : term_id || null;
 
-    if (baseAmountNGN <= 0) return json({ error: "No valid payments" }, 400);
+    // --- Check student's existing DVA + phone requirement upfront -----------
+    // Validate phone BEFORE provisioning/mutating anything on Paystack so a
+    // missing phone number returns a clean prompt immediately.
+    const [{ data: existingDva }, { data: studentRecord }] = await Promise.all([
+      supabaseAdmin
+        .from("student_virtual_accounts")
+        .select("*")
+        .eq("student_id", student.id)
+        .maybeSingle(),
+      supabaseAdmin
+        .from("students")
+        .select("parent_email, parent_phone")
+        .eq("id", student.id)
+        .maybeSingle(),
+    ]);
 
-    const quote = quoteCheckout(baseAmountNGN, PLATFORM_FEE_RATE);
-    if (quote.baseKobo < 100) return json({ error: "The minimum payment is ₦1." }, 400);
+    const normalizedIncomingPhone =
+      parent_phone !== undefined && parent_phone !== null && String(parent_phone).trim() !== ""
+        ? normalizePhone(String(parent_phone))
+        : null;
 
-    const gatewayId = selectGateway(quote.baseKobo);
-    const gateway = gatewayFor(gatewayId);
-    if (!gateway.secret()) {
-      console.error(`${gatewayId}: secret key not configured`);
-      return json({ error: "Payment provider not configured" }, 500);
+    if (parent_phone !== undefined && String(parent_phone).trim() !== "" && !normalizedIncomingPhone) {
+      return json(
+        {
+          error: "That phone number doesn't look right. Enter a valid Nigerian number like 08012345678.",
+          code: "invalid_phone",
+        },
+        400
+      );
     }
 
-    // --- Ensure the school has a settlement account at THIS gateway ---------
-    //
-    // Bank details live in school_settlement, not on schools: schools is
-    // anon-readable for the pre-login portal, which made every school's account
-    // number public (migration 20260823120000).
-    const settlement = await getSettlement(supabaseAdmin, school.id);
-    const key = settlementKey(gatewayId);
-    let settlementAccountId = cachedAccountId(settlement, key);
+    const effectivePhone = normalizedIncomingPhone || normalizePhone(studentRecord?.parent_phone);
 
-    if (!settlementAccountId) {
+    if (!existingDva && !effectivePhone) {
+      return json(
+        {
+          error: "Please enter a parent/guardian phone number (e.g. 08012345678) to generate your bank transfer account.",
+          code: "phone_required",
+        },
+        400
+      );
+    }
+
+    // Persist newly provided parent phone onto the student row.
+    if (normalizedIncomingPhone && normalizedIncomingPhone !== studentRecord?.parent_phone) {
+      await supabaseAdmin
+        .from("students")
+        .update({ parent_phone: normalizedIncomingPhone })
+        .eq("id", student.id);
+    }
+
+    // --- Ensure school subaccount exists & has percentage_charge = 1.48 -----
+    const settlement = await getSettlement(supabaseAdmin, school.id);
+    const key = settlementKey("paystack_dva");
+    let subaccountCode = cachedAccountId(settlement, key);
+
+    if (!subaccountCode) {
       if (!settlement.bankName || !settlement.accountNumber) {
         return json(
-          { error: "This school has not set up its bank account for receiving payments. Ask the school owner to add bank details in Settings." },
+          {
+            error:
+              "This school has not set up its bank account for receiving payments. Ask the school owner to add bank details in Settings.",
+          },
           400
         );
       }
-      const bankCode = await resolveBankCode(gateway, settlement.bankName);
+      const bankCode = await resolveBankCode(settlement.bankName);
       if (!bankCode) {
         return json(
-          { error: `Could not match the school's bank ("${settlement.bankName}") to a bank code. Ask the school owner to re-select their bank in Settings.` },
+          {
+            error: `Could not match the school's bank ("${settlement.bankName}") to a bank code. Ask the school owner to re-select their bank in Settings.`,
+          },
           400
         );
       }
       try {
-        const created = await gateway.createSettlementAccount({
+        const created = await createSettlementAccount({
           schoolName: school.name,
           accountNumber: settlement.accountNumber,
           accountName: settlement.accountName || school.name,
           bankName: settlement.bankName,
           bankCode,
         });
-        settlementAccountId = created.id;
+        subaccountCode = created.id;
         await cacheSettlementAccount(
-          supabaseAdmin, school.id, settlement, key, created.id, created.extra ?? {}
+          supabaseAdmin,
+          school.id,
+          settlement,
+          key,
+          created.id,
+          created.extra
         );
       } catch (err) {
-        console.error("settlement account creation failed:", err);
+        console.error("subaccount provisioning failed:", err);
         return json(
           { error: err instanceof Error ? err.message : "Could not set up the school's settlement account." },
           502
         );
       }
+    } else if (Number(settlement.settings.paystack_subaccount_pct) !== SUBACCOUNT_PERCENTAGE_CHARGE) {
+      // Legacy subaccount created before the DVA 1.48% split: upgrade once so
+      // incoming DVA transfers route 98.52% to the school and 1.48% to platform.
+      try {
+        await ensureSubaccountPercentage(subaccountCode, SUBACCOUNT_PERCENTAGE_CHARGE);
+        await cacheSettlementAccount(supabaseAdmin, school.id, settlement, key, subaccountCode, {
+          paystack_subaccount_pct: SUBACCOUNT_PERCENTAGE_CHARGE,
+        });
+      } catch (err) {
+        console.error("subaccount percentage sync failed:", err);
+        return json(
+          { error: err instanceof Error ? err.message : "Could not verify the school's settlement account." },
+          502
+        );
+      }
     }
 
-    // --- Initialize ---------------------------------------------------------
-    const reference = `${gateway.refPrefix}-${Date.now().toString(36).toUpperCase()}-${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
+    // --- Ensure student's permanent Paystack-Titan DVA ----------------------
+    let dvaInfo: {
+      bank_name: string;
+      account_number: string;
+      account_name: string;
+      bank_slug: string;
+    };
 
-    const { data: studentRecord } = await supabaseAdmin
-      .from("students")
-      .select("parent_email")
-      .eq("id", student.id)
-      .maybeSingle();
-    const emailOk = (e: unknown): e is string =>
-      typeof e === "string" && /^[^\s@]+@[^\s@]+\.[a-zA-Z]{2,}$/.test(e) && !e.endsWith(".test");
-    // Paystack requires a customer email, so a student with no parent email on
-    // file still needs one synthesised. It MUST be on a domain we own.
-    //
-    // This used to be @eduledgerng.ng — a domain nobody has registered. Anyone
-    // could buy it for the price of a domain, point a catch-all at it, and
-    // start receiving every such receipt: student id, school, amount,
-    // reference. A dormant leak switchable by a stranger.
-    //
-    // students.eduledgerng.com is a subdomain of a domain we control, so the
-    // namespace cannot be taken. It publishes no MX, so the receipt bounces at
-    // DNS rather than landing in the real eduledgerng.com mailbox.
-    const customerEmail = emailOk(studentRecord?.parent_email)
-      ? studentRecord!.parent_email!
-      : `${String(student.student_id).replace(/[^a-zA-Z0-9]/g, "").toLowerCase() || "student"}@students.eduledgerng.com`;
+    if (existingDva) {
+      // If the school changed its bank account, re-bind this student's DVA to
+      // the new subaccount before showing the account number.
+      if (existingDva.subaccount_code !== subaccountCode) {
+        try {
+          await updateDedicatedAccountSplit(existingDva.account_number, subaccountCode);
+          await supabaseAdmin
+            .from("student_virtual_accounts")
+            .update({ subaccount_code: subaccountCode, updated_at: new Date().toISOString() })
+            .eq("id", existingDva.id);
+        } catch (err) {
+          console.error("DVA split re-bind failed:", err);
+          return json(
+            { error: err instanceof Error ? err.message : "Could not update virtual account settlement routing." },
+            502
+          );
+        }
+      }
+      dvaInfo = {
+        bank_name: existingDva.bank_name,
+        account_number: existingDva.account_number,
+        account_name: existingDva.account_name,
+        bank_slug: existingDva.bank_slug,
+      };
+    } else {
+      // Globally unique per-student email on a domain we own so siblings
+      // sharing a parent_email never collide onto the same Paystack customer
+      // and NUBAN. Real parent_email stays in customer metadata.
+      const uniqueCustomerEmail = `student-${student.id}@students.eduledgerng.com`;
+      const { firstName, lastName } = splitStudentName(
+        String(student.name || ""),
+        String(student.student_id || "Student")
+      );
 
-    let init;
-    try {
-      init = await gateway.initialize({
-        reference,
-        amountKobo: quote.totalKobo,
-        platformFeeKobo: quote.platformKobo,
-        email: customerEmail,
-        customerName: String(student.name || student.student_id),
-        callbackUrl: safeCallbackUrl(callback_url),
-        settlementAccountId,
-        metadata: {
-          reference,
-          gateway: gatewayId,
+      try {
+        const customer = await ensurePaystackCustomer({
+          email: uniqueCustomerEmail,
+          firstName,
+          lastName,
+          phone: effectivePhone!,
+          metadata: {
+            school_id: school.id,
+            school_slug,
+            student_db_id: student.id,
+            student_id: student.student_id,
+            parent_email: studentRecord?.parent_email || null,
+          },
+        });
+
+        const assigned = await createDedicatedAccount({
+          customerId: customer.customerId,
+          customerCode: customer.customerCode,
+          subaccountCode,
+        });
+
+        const { error: saveDvaError } = await supabaseAdmin
+          .from("student_virtual_accounts")
+          .upsert(
+            {
+              student_id: student.id,
+              school_id: school.id,
+              paystack_customer_id: assigned.customerId,
+              paystack_customer_code: assigned.customerCode,
+              paystack_dedicated_account_id: assigned.dedicatedAccountId,
+              bank_name: assigned.bankName,
+              bank_slug: assigned.bankSlug,
+              account_number: assigned.accountNumber,
+              account_name: assigned.accountName,
+              subaccount_code: subaccountCode,
+              active: true,
+              updated_at: new Date().toISOString(),
+            },
+            { onConflict: "student_id" }
+          );
+        if (saveDvaError) {
+          console.error("Failed to save student_virtual_accounts row:", saveDvaError.message);
+          return json({ error: "Could not save virtual account details. Please try again." }, 500);
+        }
+
+        dvaInfo = {
+          bank_name: assigned.bankName,
+          account_number: assigned.accountNumber,
+          account_name: assigned.accountName,
+          bank_slug: assigned.bankSlug,
+        };
+      } catch (err) {
+        console.error("DVA provisioning failed:", err);
+        return json(
+          { error: err instanceof Error ? err.message : "Could not generate bank transfer account." },
+          502
+        );
+      }
+    }
+
+    // --- Record (or reuse recent identical) pending DVA intent --------------
+    const encodedItems = validatedItems.map((i) => encodeFeeItem(i.fee_item_id, i.name, i.amount));
+    const fifteenMinAgo = Date.now() - 15 * 60 * 1000;
+    const reusable = (existingPayments || []).find(
+      (p: {
+        id: string;
+        reference?: string | null;
+        status?: string | null;
+        gateway?: string | null;
+        expected_total_kobo?: number | null;
+        items?: string[] | null;
+        date?: string | null;
+      }) =>
+        p.status === "pending" &&
+        p.gateway === "paystack_dva" &&
+        Number(p.expected_total_kobo) === quote.totalKobo &&
+        JSON.stringify(p.items || []) === JSON.stringify(encodedItems) &&
+        p.date &&
+        new Date(p.date).getTime() >= fifteenMinAgo
+    );
+
+    let paymentId: string | null = reusable?.id ?? null;
+    let reference: string =
+      reusable?.reference ||
+      `EDU-DVA-${Date.now().toString(36).toUpperCase()}-${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
+
+    if (!reusable) {
+      const { data: inserted, error: pendingError } = await supabaseAdmin
+        .from("payments")
+        .insert({
           school_id: school.id,
-          school_slug,
-          student_db_id: student.id,
-          student_id: student.student_id,
-          base_amount: baseAmountNGN,
-          platform_fee: quote.platformKobo / 100,
-          processing_fee: quote.processingFeeKobo / 100,
-          total_ngn: quote.totalKobo / 100,
+          student_id: student.id,
+          amount: baseAmountNGN,
+          amount_paid: 0,
+          reference,
+          method: "Bank Transfer (DVA)",
+          gateway: "paystack_dva",
           expected_total_kobo: quote.totalKobo,
+          status: "pending",
+          items: encodedItems,
           session_id: paymentSessionId,
           term_id: paymentTermId,
-          items: validatedItems,
-        },
-      });
-    } catch (err) {
-      console.error(`${gatewayId} initialize failed:`, err);
-      return json({ error: err instanceof Error ? err.message : "Failed to start payment" }, 502);
-    }
+        })
+        .select("id, reference")
+        .maybeSingle();
 
-    // Record the attempt as pending before redirecting. Best-effort: if this
-    // fails the webhook still records the payment on success.
-    const { error: pendingError } = await supabaseAdmin.from("payments").insert({
-      school_id: school.id,
-      student_id: student.id,
-      amount: baseAmountNGN,
-      amount_paid: 0,
-      reference,
-      method: "Paystack",
-      gateway: gatewayId,
-      // The underpayment guard reads this off the row rather than trusting the
-      // gateway to echo our metadata back — see _shared/recordPayment.ts.
-      expected_total_kobo: quote.totalKobo,
-      status: "pending",
-      items: validatedItems.map((i) => encodeFeeItem(i.fee_item_id, i.name, i.amount)),
-      session_id: paymentSessionId,
-      term_id: paymentTermId,
-    });
-    if (pendingError) {
-      console.error("create-payment: pending insert failed:", pendingError.message);
+      if (pendingError) {
+        console.error("create-payment: pending insert failed:", pendingError.message);
+      } else if (inserted) {
+        paymentId = inserted.id;
+        reference = inserted.reference || reference;
+      }
     }
 
     return json({
-      authorization_url: init.checkoutUrl,
-      gateway: gatewayId,
+      mode: "dva",
+      gateway: "paystack_dva",
+      payment_id: paymentId,
       reference,
       base_amount: baseAmountNGN,
+      service_charge: quote.chargeKobo / 100,
       processing_fee: quote.processingFeeKobo / 100,
+      platform_fee: quote.platformKobo / 100,
       total_ngn: quote.totalKobo / 100,
+      dva: dvaInfo,
+      parent_phone: effectivePhone,
     });
   } catch (error) {
     console.error("Error in create-payment:", error);

@@ -9,6 +9,7 @@ interface StudentData {
   session?: string | null;
   school_id?: string;
   must_change_pin?: boolean;
+  parent_phone?: string | null;
 }
 
 interface SchoolData {

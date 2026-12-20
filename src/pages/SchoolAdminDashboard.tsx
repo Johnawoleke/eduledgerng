@@ -48,6 +48,7 @@ import {
 import { generateReceiptPdf, parsePaymentItems } from "@/lib/generateReceiptPdf";
 import { buildStatement, statementToCsv } from "@/lib/studentStatement";
 import { parseRosterRows, describeRejections, rejectedRowsCsv, rosterTemplateCsv } from "@/lib/rosterImport";
+import { normalizePhone } from "@/lib/phone";
 import { generateStatementPdf } from "@/lib/generateStatementPdf";
 import { isSettledPayment } from "@/lib/paymentStatus";
 import {
@@ -108,6 +109,7 @@ interface StudentRow {
   default_pin: string | null;
   must_change_pin: boolean;
   parent_email: string | null;
+  parent_phone?: string | null;
   status: string;
   totalFees: number;
   totalPaid: number;
@@ -272,6 +274,7 @@ const SchoolAdminDashboard = () => {
   const [newMiddleName, setNewMiddleName] = useState("");
   const [newStudentClass, setNewStudentClass] = useState("");
   const [newParentEmail, setNewParentEmail] = useState("");
+  const [newParentPhone, setNewParentPhone] = useState("");
   const [addingStudent, setAddingStudent] = useState(false);
   const [uploadingStudents, setUploadingStudents] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -981,6 +984,12 @@ const SchoolAdminDashboard = () => {
       toast.error("That Parent/Guardian email doesn't look right. Leave it blank if you don't have one.");
       return;
     }
+    const rawParentPhone = newParentPhone.trim();
+    const parentPhone = rawParentPhone ? normalizePhone(rawParentPhone) : null;
+    if (rawParentPhone && !parentPhone) {
+      toast.error("That Parent/Guardian phone number doesn't look right (e.g. 08012345678). Leave it blank if you don't have one.");
+      return;
+    }
     setAddingStudent(true);
 
     const fullName = [newSurname.trim(), newFirstName.trim(), newMiddleName.trim()].filter(Boolean).join(" ");
@@ -1004,6 +1013,7 @@ const SchoolAdminDashboard = () => {
       default_pin: tempPassword,
       must_change_pin: true,
       parent_email: parentEmail || null,
+      ...(parentPhone ? { parent_phone: parentPhone } : {}),
       status: "active",
     } as any);
 
@@ -1035,7 +1045,7 @@ const SchoolAdminDashboard = () => {
       setStudentsClassFilter(newStudentClass);
       setAddStudentOpen(false);
       setNewSurname(""); setNewFirstName(""); setNewMiddleName("");
-      setNewStudentClass(""); setNewParentEmail("");
+      setNewStudentClass(""); setNewParentEmail(""); setNewParentPhone("");
       loadData();
     }
     setAddingStudent(false);
@@ -1347,6 +1357,7 @@ const SchoolAdminDashboard = () => {
           must_change_pin: true,
           status: "active",
           parent_email: r.parentEmail,
+          ...(r.parentPhone ? { parent_phone: r.parentPhone } : {}),
         };
       });
 
@@ -3013,6 +3024,16 @@ const SchoolAdminDashboard = () => {
                 <p className="text-xs text-muted-foreground">
                   Only used to email this student's login and receipts. Leave it blank if the
                   parent has no email — you can still print their login slip.
+                </p>
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="parentPhone">
+                  Parent/Guardian Phone <span className="text-muted-foreground font-normal">(optional)</span>
+                </Label>
+                <Input id="parentPhone" type="tel" inputMode="tel" placeholder="e.g. 08012345678" value={newParentPhone} onChange={(e) => setNewParentPhone(e.target.value)} />
+                <p className="text-xs text-muted-foreground">
+                  Used when creating the student's permanent bank transfer account. If left blank,
+                  the parent will be asked once on their first payment.
                 </p>
               </div>
             </div>

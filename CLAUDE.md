@@ -128,36 +128,29 @@ with them. `src/lib/paystackFees.ts` stays: `Calculator.tsx` uses it and
 
 The legacy Zendfi flow (`create-zendfi-payment`, `zendfi-webhook`), `student-payment`, and `check-user-exists` were **deleted** in the 2026-08-03 security pass. `student-payment` could write `payments` rows that defaulted to `status = 'success'` with no gateway involved; `check-user-exists` was an unauthenticated email-enumeration oracle with no callers. If they still exist in the hosted project, delete them there too (`supabase functions delete <name>`).
 
-### Payment gateway: Paystack
+### Payment gateway: Paystack Dedicated Virtual Accounts (DVA)
 
-**Paystack is the only gateway.** Squad (HabariPay) was routed here from
-2026-08-06 and removed on 2026-08-17 without ever having settled a payment — no
-school completed sub-merchant provisioning, so no historical row depends on it.
-The pluggable layer it introduced was kept, because it is what makes adding
-Paystack for Education a rate constant plus a threshold rather than a rewrite.
+**Paystack DVA + Subaccount split is the live payment flow.** Each school gets a Paystack **subaccount** with `percentage_charge: 1.48` (school receives `98.52%`, EduLedgerNG's main account keeps `1.48%` and bears Paystack's DVA fee of `1%` capped at `₦300`). Each student gets one permanent **Paystack-Titan** NUBAN stored in `student_virtual_accounts`, bound directly to the school's subaccount (and automatically re-bound via `POST /dedicated_account/split` if the school changes its bank account).
 
-Three pieces:
+Four pieces:
 
-- `src/lib/gatewayMoney.ts` (mirrored to `supabase/functions/_shared/gatewayMoney.ts`, sync asserted by `gatewayMoney.test.ts`) — rates, the gross-up, and `selectGateway()`. This is the LIVE checkout maths. Regenerate the mirror from the source rather than editing both. Do not confuse it with `src/lib/gatewayFees.ts`, which is the modelling library behind `/gateway-lab` and touches no real payment — that one still models Squad and other providers on purpose, for comparison.
-- `supabase/functions/_shared/gateways.ts` — the provider adapter (initialize, verify, webhook signature, webhook parse, subaccount creation) behind a common `Gateway` interface. Backend only; it reads secrets. `_shared/bankNames.ts` holds the bank-name matcher, split out so it stays Deno-free and unit-testable.
-- `supabase/functions/_shared/recordPayment.ts` — settling a payment, in ONE place. The webhook and the redirect-verify both call it, so the underpayment guard and the item encoding cannot drift apart.
+- `src/lib/gatewayMoney.ts` (mirrored to `supabase/functions/_shared/gatewayMoney.ts`, sync asserted by `gatewayMoney.test.ts`) — live DVA money maths (`SUBACCOUNT_PERCENTAGE_CHARGE = 1.48`, `grossUpDvaKobo`, `schoolSettledKobo`, `quoteCheckout`). Whole-Naira transfer totals so parents never type kobo in bank apps.
+- `src/lib/dvaAllocation.ts` (mirrored to `supabase/functions/_shared/dvaAllocation.ts`, sync asserted by `dvaAllocation.test.ts`) — deterministic reconciliation of incoming DVA transfers (exact quote, rounded up, partial installment, unplanned direct bank transfer, or overpayment).
+- `src/lib/phone.ts` (mirrored to `supabase/functions/_shared/phone.ts`, sync asserted by `phone.test.ts`) — E.164 phone normalisation for Paystack customer creation (`students.parent_phone`, optional at onboarding and prompted once on first payment if absent).
+- `supabase/functions/_shared/gateways.ts` & `_shared/recordPayment.ts` — Paystack API adapter (subaccount provisioning + 1.48% sync, unique per-student Paystack customer `student-<uuid>@students.eduledgerng.com` so siblings never share a NUBAN, DVA creation/re-binding, recent DVA transaction lookup) and single-path settlement (`settleDvaTransfer` + legacy `settlePayment`).
 
-Functions: `create-payment`, `verify-payment`, `paystack-webhook`. `payments.gateway` records which provider took each row (migration 20260806100000); it is always `paystack` now, and the column stays so a second gateway needs no migration.
+Functions: `create-payment`, `verify-payment`, `paystack-webhook`. `payments.gateway` is `'paystack_dva'` for DVA rows (`'paystack'` retained for historical checkout rows).
 
-**Money model.** The school receives the EXACT fee it set. The platform's 1% and Paystack's charge are both added on top and borne by the parent:
+**Money model.** The school receives **100%** of the fee it set. Parents pay a flat **~1.50%** all-in service & transfer charge (rounded UP to the nearest whole Naira):
 
 ```
 base            = the fee the school set
-platform_fee    = 1% of base                    -> platform's Paystack account
-total charged   = grossUp(base + platform_fee)  -> parent pays this
-school receives = base + platform_fee - platform_fee = base
+total transfer  = smallest whole-Naira T where T - ceil(1.48% * T) >= base  (~base + 1.50%)
+school receives = 98.52% of T >= base  (100% of fee, settled automatically via subaccount)
+platform keeps  = 1.48% of T - Paystack DVA fee (1% cap ₦300)  (~0.49% under ₦30k; 0.90%-1.47% above ₦30k)
 ```
 
-The 1% is collected inline by the adapter as `transaction_charge` with `bearer: "subaccount"`, so it lands in the platform account rather than the school's. Each school gets a Paystack **subaccount** provisioned lazily on first payment: `create-payment` resolves the bank code from `schools.bank_name` via Paystack's `/bank` API (paginated, following the cursor) and caches it in `schools.settings.paystack_subaccount_code`.
-
-**Rate: Paystack standard**, 1.5% + ₦100, the ₦100 waived under ₦2,500, capped ₦2,000. If the **Education** plan (0.7% capped ₦1,500) is approved, add it as a second `GatewayPricing` and give `selectGateway()` a threshold. Do NOT simply lower the numbers in `PAYSTACK` — Paystack deducts whatever your account is actually on, so pricing against an unapproved rate makes every school short on every payment.
-
-**The gross-up uses the DEAREST channel a gateway offers** (`gatewayFeeKobo` takes a max). The parent picks card/transfer at Paystack's own checkout, after we have fixed the amount — pricing on anything but the worst case would let a card payment under-settle the school. A cheaper channel just leaves a small surplus, which settles to the school.
+Automated T+1 subaccount settlements carry **₦0 Paystack transfer fee** and avoid the **₦50 outbound balance transfer stamp duty** (never collect into main balance and push out via Transfers API). Updating a legacy `0%` subaccount to `1.48%` resets Paystack's manual `is_verified` check once — run `npm run paystack:unverified` after migration to verify any flagged school subaccounts in Paystack Dashboard.
 
 **`verify-payment` only marks an attempt failed when the gateway says it is terminally over** (`isTerminalFailure` in `gateways.ts`). A `pending` verify — routine for a bank transfer the payer has just authorised, since the dashboard verifies the instant checkout redirects back — must leave the row alone for the webhook. Writing it off meant that if the webhook was then missed, the money stayed collected while `create-payment` stopped counting the row as settled and asked the student to pay again.
 

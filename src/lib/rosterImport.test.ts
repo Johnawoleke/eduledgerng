@@ -45,6 +45,18 @@ describe("parseRosterRows", () => {
     expect(accepted[0].parentEmail).toBeNull();
     expect(accepted[1].parentEmail).toBe("real@example.com");
   });
+
+  it("accepts and normalises optional parent_phone without rejecting rows missing one", () => {
+    const { accepted, rejected } = parseRosterRows([
+      { name: "A", class: "JSS1", parent_phone: "0801 234 5678" },
+      { name: "B", class: "JSS1", parent_phone: "bad-phone" },
+      { name: "C", class: "JSS1" },
+    ]);
+    expect(rejected).toHaveLength(0);
+    expect(accepted[0].parentPhone).toBe("+2348012345678");
+    expect(accepted[1].parentPhone).toBeNull();
+    expect(accepted[2].parentPhone).toBeNull();
+  });
 });
 
 describe("suggestClass", () => {
@@ -178,11 +190,13 @@ describe("rosterTemplateCsv", () => {
     }
   });
 
-  it("names every column the parser reads, and shows parent_email is optional", () => {
-    expect(rosterTemplateCsv().split("\n")[0]).toBe("name,class,parent_email");
+  it("names every column the parser reads, and shows parent_email and parent_phone are optional", () => {
+    expect(rosterTemplateCsv().split("\n")[0]).toBe("name,class,parent_email,parent_phone");
     const { accepted } = parseRosterRows(parsed());
     expect(accepted.some((a) => a.parentEmail)).toBe(true);
     expect(accepted.some((a) => !a.parentEmail)).toBe(true);
+    expect(accepted.some((a) => a.parentPhone)).toBe(true);
+    expect(accepted.some((a) => !a.parentPhone)).toBe(true);
   });
 
   it("includes a three-part name, because middle names are supported", () => {

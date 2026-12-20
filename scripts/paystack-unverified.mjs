@@ -49,6 +49,7 @@ const mode = KEY.startsWith("sk_live_") ? "LIVE" : "TEST";
 console.log(`\n${mode} integration — ${all.length} subaccount(s)\n`);
 
 const unverified = all.filter((s) => s.is_verified === false);
+const wrongPct = all.filter((s) => Math.abs(Number(s.percentage_charge) - 1.48) > 0.001);
 const byAccount = new Map();
 for (const s of all) {
   const k = String(s.account_number || "").replace(/\D/g, "");
@@ -64,7 +65,18 @@ if (unverified.length === 0) {
   console.log("  Paystack dashboard (Subaccounts -> select -> Verify Subaccounts):\n");
   for (const s of unverified) {
     console.log(`    ${s.subaccount_code}  ${String(s.business_name || "").slice(0, 34).padEnd(36)}` +
-      `${s.settlement_bank || ""} ${s.account_number || ""}`);
+      `${s.settlement_bank || ""} ${s.account_number || ""}  pct=${s.percentage_charge}%`);
+  }
+  console.log("");
+}
+
+if (wrongPct.length > 0) {
+  console.log(`  ${wrongPct.length} subaccount(s) do not yet have percentage_charge=1.48%`);
+  console.log("  (create-payment auto-updates these on the school's next DVA payment,");
+  console.log("  which will then require one Verify click in Paystack Dashboard):\n");
+  for (const s of wrongPct) {
+    console.log(`    ${s.subaccount_code}  ${String(s.business_name || "").slice(0, 34).padEnd(36)}` +
+      `pct=${s.percentage_charge}%`);
   }
   console.log("");
 }

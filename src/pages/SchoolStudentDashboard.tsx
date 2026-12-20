@@ -9,11 +9,12 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { LogOut, Wallet, CreditCard, History, Eye, EyeOff, KeyRound, Loader2 } from "lucide-react";
+import { LogOut, Wallet, CreditCard, History, Eye, EyeOff, KeyRound, Loader2, Copy, Check, Building2, RefreshCw, ArrowLeft } from "lucide-react";
 import { toast } from "sonner";
 import { supabase } from "@/integrations/supabase/client";
 import { readFunctionsError } from "@/lib/utils";
 import { quoteCheckout } from "@/lib/gatewayMoney";
+import { normalizePhone } from "@/lib/phone";
 import { isSettledPayment } from "@/lib/paymentStatus";
 import AcademicPeriodSelector from "@/components/AcademicPeriodSelector";
 import { useAcademicPeriods } from "@/hooks/useAcademicPeriods";
@@ -31,6 +32,21 @@ interface PayableFee {
   period_label?: string;
 }
 
+interface VirtualAccountInfo {
+  bank_name: string;
+  account_number: string;
+  account_name: string;
+}
+
+interface ActiveDvaTransfer {
+  payment_id: string | null;
+  reference: string;
+  base_amount: number;
+  service_charge: number;
+  total_ngn: number;
+  dva: VirtualAccountInfo;
+}
+
 const formatNaira = (amount: number) =>
   new Intl.NumberFormat("en-NG", { style: "currency", currency: "NGN", minimumFractionDigits: 0 }).format(amount || 0);
 
@@ -44,6 +60,12 @@ const SchoolStudentDashboard = () => {
   const [feeAmounts, setFeeAmounts] = useState<Record<string, string>>({});
   const [processingPayment, setProcessingPayment] = useState(false);
   const [paymentRefreshKey, setPaymentRefreshKey] = useState(0);
+  const [virtualAccount, setVirtualAccount] = useState<VirtualAccountInfo | null>(null);
+  const [parentPhoneInput, setParentPhoneInput] = useState("");
+  const [phoneError, setPhoneError] = useState<string | null>(null);
+  const [activeTransfer, setActiveTransfer] = useState<ActiveDvaTransfer | null>(null);
+  const [checkingTransfer, setCheckingTransfer] = useState(false);
+  const [copiedField, setCopiedField] = useState<"account" | "amount" | null>(null);
 
   // Change-password dialog
   const [changePwOpen, setChangePwOpen] = useState(false);
@@ -201,6 +223,9 @@ const SchoolStudentDashboard = () => {
 
           setAllTerms({ totals: !!data.totals, owing: Array.isArray(data.owing) });
           setStudentData(data.feeItems || [], data.payments || [], data.student);
+          if (data.virtual_account?.account_number) {
+            setVirtualAccount(data.virtual_account);
+          }
           setOwing(Array.isArray(data.owing) ? data.owing : derived);
           setTotals(
             data.totals || {
@@ -299,20 +324,77 @@ const SchoolStudentDashboard = () => {
     }, 0);
   }, [selectedFees, feeAmounts, payableFees]);
 
-  // The school receives the full fee; our 1% platform charge and the gateway's
-  // fee are both added on top (paid by the parent). All the math lives in
-  // src/lib/gatewayMoney.ts, which picks the same gateway the server will
-  // (selectGateway) and is kept in sync with its Deno copy by the test suite.
+  // The school receives the full fee (100%); a flat ~1.5% service & transfer
+  // charge is added on top (rounded to whole Naira for Nigerian bank apps)
+  // covering both Paystack's DVA fee and EduLedgerNG. All the math lives in
+  // src/lib/gatewayMoney.ts, kept in sync with its Deno copy by the test suite.
   const breakdown = quoteCheckout(basePaymentTotal);
-  const platformFee = breakdown.platformKobo / 100;
-  const processingFee = breakdown.processingFeeKobo / 100;
+  const serviceCharge = breakdown.chargeKobo / 100;
   const paymentTotal = breakdown.totalKobo / 100;
+
+  const needsParentPhone = !virtualAccount && !student?.parent_phone;
 
   const openPaymentModal = () => {
     setSelectedFees({});
     setFeeAmounts({});
+    setActiveTransfer(null);
+    setPhoneError(null);
+    setParentPhoneInput(student?.parent_phone || "");
     setPaymentOpen(true);
   };
+
+  const copyValue = async (text: string, field: "account" | "amount") => {
+    try {
+      await navigator.clipboard?.writeText(text);
+      setCopiedField(field);
+      toast.success(field === "account" ? "Account number copied" : "Amount copied");
+      setTimeout(() => setCopiedField((prev) => (prev === field ? null : prev)), 2000);
+    } catch {
+      toast.error("Could not copy automatically — please copy the digits shown.");
+    }
+  };
+
+  const checkDvaTransfer = async (silent = false) => {
+    if (!activeTransfer || !studentSession) return;
+    if (!silent) setCheckingTransfer(true);
+    try {
+      const { data, error } = await supabase.functions.invoke("verify-payment", {
+        body: {
+          payment_id: activeTransfer.payment_id,
+          reference: activeTransfer.reference,
+          session_token: studentSession.token,
+        },
+      });
+      if (!error && data?.success) {
+        toast.success("Payment confirmed! Your fee balance has been updated.");
+        setActiveTransfer(null);
+        setPaymentOpen(false);
+        setPaymentRefreshKey((k) => k + 1);
+      } else if (!silent) {
+        toast.info(
+          "Transfer not confirmed yet — bank transfers usually land within 1–2 minutes. We'll keep checking."
+        );
+      }
+    } catch (err) {
+      if (!silent) {
+        console.error("DVA transfer check failed:", err);
+        toast.error("Could not check payment status right now. Try again in a moment.");
+      }
+    } finally {
+      if (!silent) setCheckingTransfer(false);
+    }
+  };
+
+  // Gently poll while the bank transfer details are on screen so the modal
+  // confirms automatically seconds after the parent sends the transfer.
+  useEffect(() => {
+    if (!paymentOpen || !activeTransfer || !studentSession) return;
+    const timer = window.setInterval(() => {
+      checkDvaTransfer(true);
+    }, 5000);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [paymentOpen, activeTransfer?.payment_id, activeTransfer?.reference, studentSession?.token]);
 
   const statusColor = (status: string) => {
     if (status === "paid") return "bg-primary/15 text-primary border-primary/30";
@@ -598,149 +680,331 @@ const SchoolStudentDashboard = () => {
       </main>
 
       {/* Payment Modal */}
-      <Dialog open={paymentOpen} onOpenChange={setPaymentOpen}>
+      <Dialog
+        open={paymentOpen}
+        onOpenChange={(open) => {
+          setPaymentOpen(open);
+          if (!open) {
+            setActiveTransfer(null);
+            setPhoneError(null);
+          }
+        }}
+      >
         <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle>Select Fees to Pay</DialogTitle>
-            <DialogDescription>
-              {/* Do not claim the whole payment belongs to the period on screen:
-                  an older term's fee is settled against ITS term, and saying
-                  otherwise contradicts the labels on the items below. */}
-              Each fee is paid against the term it belongs to.
-            </DialogDescription>
-          </DialogHeader>
-          <div className="space-y-3 max-h-[50vh] overflow-y-auto">
-            {owingByPeriod.length === 0 ? (
-              <p className="text-sm text-muted-foreground text-center py-4">All fees are paid!</p>
-            ) : (
-              owingByPeriod.map((group) => (
-                <div key={group.label} className="space-y-2">
-                  <div className="flex items-center justify-between gap-2 pt-1">
-                    <p className="text-sm font-semibold">{group.label}</p>
-                    <span className="text-sm text-muted-foreground">{formatNaira(group.total)}</span>
+          {activeTransfer ? (
+            <>
+              <DialogHeader>
+                <DialogTitle className="flex items-center gap-2">
+                  <Building2 className="w-5 h-5 text-primary" />
+                  Transfer to Pay
+                </DialogTitle>
+                <DialogDescription>
+                  Send the exact amount below from any Nigerian bank app. Your fees update
+                  automatically once the transfer lands.
+                </DialogDescription>
+              </DialogHeader>
+
+              <div className="space-y-4 py-1">
+                <div className="rounded-xl border border-primary/30 bg-primary/5 p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs uppercase tracking-wide text-muted-foreground">Bank Name</span>
+                    <span className="text-sm font-semibold">{activeTransfer.dva.bank_name}</span>
                   </div>
-                  {group.fees.map((fee) => {
-                    const owingHere = Number(fee.amount || 0) - Number(fee.paid || 0);
-                    const isSelected = !!selectedFees[fee.id];
-                    return (
-                      <div
-                        key={fee.id}
-                        className={`flex items-start gap-3 p-3 rounded-lg border transition-colors ${
-                          isSelected ? "border-primary/40 bg-primary/5" : "border-border"
-                        }`}
-                      >
-                        <Checkbox checked={isSelected} onCheckedChange={() => toggleFee(fee.id)} className="mt-0.5" />
-                        <div className="flex-1 min-w-0">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-sm font-medium">{fee.name || "Unnamed Fee"}</span>
-                            <Badge variant="outline" className={statusColor(fee.status || "unpaid")}>
-                              {fee.status || "unpaid"}
-                            </Badge>
-                          </div>
-                          <p className="text-xs text-muted-foreground mt-0.5">
-                            Total: {formatNaira(Number(fee.amount || 0))} &bull; Paid: {formatNaira(Number(fee.paid || 0))} &bull; Owing: {formatNaira(owingHere)}
-                          </p>
-                          {isSelected && (
-                            <div className="mt-2 flex items-center gap-2">
-                              <span className="text-xs text-muted-foreground whitespace-nowrap">Pay:</span>
-                              <Input
-                                type="number"
-                                className="h-8 text-sm"
-                                value={feeAmounts[fee.id] || ""}
-                                min={1}
-                                max={owingHere}
-                                onChange={(e) => {
-                                  const val = Math.min(Math.max(Number(e.target.value), 0), owingHere);
-                                  setFeeAmounts((prev) => ({ ...prev, [fee.id]: String(val || "") }));
-                                }}
-                              />
-                              <span className="text-xs text-muted-foreground whitespace-nowrap">/ {formatNaira(owingHere)}</span>
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
+
+                  <div className="flex items-center justify-between gap-2 border-t border-primary/15 pt-3">
+                    <div>
+                      <p className="text-xs uppercase tracking-wide text-muted-foreground">Account Number</p>
+                      <p className="text-2xl font-mono font-bold tracking-wider mt-0.5">
+                        {activeTransfer.dva.account_number}
+                      </p>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="gap-1.5 shrink-0"
+                      onClick={() => copyValue(activeTransfer.dva.account_number, "account")}
+                    >
+                      {copiedField === "account" ? (
+                        <><Check className="w-3.5 h-3.5 text-primary" /> Copied</>
+                      ) : (
+                        <><Copy className="w-3.5 h-3.5" /> Copy</>
+                      )}
+                    </Button>
+                  </div>
+
+                  {activeTransfer.dva.account_name && (
+                    <div className="flex items-center justify-between gap-2 border-t border-primary/15 pt-3">
+                      <span className="text-xs uppercase tracking-wide text-muted-foreground">Account Name</span>
+                      <span className="text-xs font-medium text-right">{activeTransfer.dva.account_name}</span>
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-between gap-2 border-t border-primary/15 pt-3">
+                    <div>
+                      <p className="text-xs uppercase tracking-wide text-muted-foreground">Amount to Transfer</p>
+                      <p className="text-xl font-bold text-primary mt-0.5">
+                        {formatNaira(activeTransfer.total_ngn)}
+                      </p>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="gap-1.5 shrink-0"
+                      onClick={() => copyValue(String(activeTransfer.total_ngn), "amount")}
+                    >
+                      {copiedField === "amount" ? (
+                        <><Check className="w-3.5 h-3.5 text-primary" /> Copied</>
+                      ) : (
+                        <><Copy className="w-3.5 h-3.5" /> Copy</>
+                      )}
+                    </Button>
+                  </div>
                 </div>
-              ))
-            )}
-          </div>
-          {payableFees.length > 0 && (
-            <div className="border-t pt-4 space-y-3">
-              {basePaymentTotal > 0 && (
-                <div className="space-y-1 text-sm">
+
+                <div className="rounded-lg border bg-muted/40 p-3 text-xs text-muted-foreground space-y-1">
                   <div className="flex justify-between">
-                    <span className="text-muted-foreground">School Fees</span>
-                    <span>{formatNaira(basePaymentTotal)}</span>
+                    <span>School Fees</span>
+                    <span className="font-medium text-foreground">{formatNaira(activeTransfer.base_amount)}</span>
                   </div>
                   <div className="flex justify-between">
-                    <span className="text-muted-foreground">Platform Charge (1%)</span>
-                    <span>{formatNaira(platformFee)}</span>
+                    <span>Service &amp; Transfer Charge (~1.5%)</span>
+                    <span className="font-medium text-foreground">{formatNaira(activeTransfer.service_charge)}</span>
                   </div>
-                  <div className="flex justify-between">
-                    <span className="text-muted-foreground">Payment Processing Fee</span>
-                    <span>{formatNaira(processingFee)}</span>
+                  <p className="pt-1.5 border-t leading-relaxed">
+                    This account number is permanent and unique to{" "}
+                    <strong className="text-foreground">{student.name}</strong>. You can reuse it
+                    for future school fee payments.
+                  </p>
+                </div>
+
+                <div className="space-y-2">
+                  <Button
+                    className="w-full gap-2"
+                    disabled={checkingTransfer}
+                    onClick={() => checkDvaTransfer(false)}
+                  >
+                    {checkingTransfer ? (
+                      <><Loader2 className="w-4 h-4 animate-spin" /> Checking transfer...</>
+                    ) : (
+                      <><RefreshCw className="w-4 h-4" /> I&apos;ve made the transfer</>
+                    )}
+                  </Button>
+                  <div className="flex items-center justify-between gap-2">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="gap-1.5"
+                      onClick={() => setActiveTransfer(null)}
+                    >
+                      <ArrowLeft className="w-3.5 h-3.5" /> Change fees
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => {
+                        setActiveTransfer(null);
+                        setPaymentOpen(false);
+                      }}
+                    >
+                      Close
+                    </Button>
                   </div>
-                  <div className="border-t my-1" />
+                </div>
+              </div>
+            </>
+          ) : (
+            <>
+              <DialogHeader>
+                <DialogTitle>Select Fees to Pay</DialogTitle>
+                <DialogDescription>
+                  Each fee is paid against the term it belongs to via bank transfer.
+                </DialogDescription>
+              </DialogHeader>
+              <div className="space-y-3 max-h-[45vh] overflow-y-auto">
+                {owingByPeriod.length === 0 ? (
+                  <p className="text-sm text-muted-foreground text-center py-4">All fees are paid!</p>
+                ) : (
+                  owingByPeriod.map((group) => (
+                    <div key={group.label} className="space-y-2">
+                      <div className="flex items-center justify-between gap-2 pt-1">
+                        <p className="text-sm font-semibold">{group.label}</p>
+                        <span className="text-sm text-muted-foreground">{formatNaira(group.total)}</span>
+                      </div>
+                      {group.fees.map((fee) => {
+                        const owingHere = Number(fee.amount || 0) - Number(fee.paid || 0);
+                        const isSelected = !!selectedFees[fee.id];
+                        return (
+                          <div
+                            key={fee.id}
+                            className={`flex items-start gap-3 p-3 rounded-lg border transition-colors ${
+                              isSelected ? "border-primary/40 bg-primary/5" : "border-border"
+                            }`}
+                          >
+                            <Checkbox checked={isSelected} onCheckedChange={() => toggleFee(fee.id)} className="mt-0.5" />
+                            <div className="flex-1 min-w-0">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-sm font-medium">{fee.name || "Unnamed Fee"}</span>
+                                <Badge variant="outline" className={statusColor(fee.status || "unpaid")}>
+                                  {fee.status || "unpaid"}
+                                </Badge>
+                              </div>
+                              <p className="text-xs text-muted-foreground mt-0.5">
+                                Total: {formatNaira(Number(fee.amount || 0))} &bull; Paid: {formatNaira(Number(fee.paid || 0))} &bull; Owing: {formatNaira(owingHere)}
+                              </p>
+                              {isSelected && (
+                                <div className="mt-2 flex items-center gap-2">
+                                  <span className="text-xs text-muted-foreground whitespace-nowrap">Pay:</span>
+                                  <Input
+                                    type="number"
+                                    className="h-8 text-sm"
+                                    value={feeAmounts[fee.id] || ""}
+                                    min={1}
+                                    max={owingHere}
+                                    onChange={(e) => {
+                                      const val = Math.min(Math.max(Number(e.target.value), 0), owingHere);
+                                      setFeeAmounts((prev) => ({ ...prev, [fee.id]: String(val || "") }));
+                                    }}
+                                  />
+                                  <span className="text-xs text-muted-foreground whitespace-nowrap">/ {formatNaira(owingHere)}</span>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ))
+                )}
+              </div>
+              {payableFees.length > 0 && (
+                <div className="border-t pt-4 space-y-3">
+                  {needsParentPhone && (
+                    <div className="space-y-1.5">
+                      <Label htmlFor="parentPhone" className="text-xs font-medium">
+                        Parent/Guardian Phone Number
+                      </Label>
+                      <Input
+                        id="parentPhone"
+                        type="tel"
+                        inputMode="tel"
+                        placeholder="e.g. 08012345678"
+                        value={parentPhoneInput}
+                        onChange={(e) => {
+                          setParentPhoneInput(e.target.value);
+                          if (phoneError) setPhoneError(null);
+                        }}
+                        className="h-9 text-sm"
+                      />
+                      {phoneError ? (
+                        <p className="text-xs text-destructive">{phoneError}</p>
+                      ) : (
+                        <p className="text-[11px] text-muted-foreground leading-snug">
+                          Needed once to create your permanent bank transfer account number.
+                        </p>
+                      )}
+                    </div>
+                  )}
+                  {basePaymentTotal > 0 && (
+                    <div className="space-y-1 text-sm">
+                      <div className="flex justify-between">
+                        <span className="text-muted-foreground">School Fees</span>
+                        <span>{formatNaira(basePaymentTotal)}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-muted-foreground">Service &amp; Transfer Charge (~1.5%)</span>
+                        <span>{formatNaira(serviceCharge)}</span>
+                      </div>
+                      <div className="border-t my-1" />
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold">Total to Transfer:</span>
+                    <span className="text-xl font-bold text-primary">{formatNaira(paymentTotal)}</span>
+                  </div>
+                  <Button
+                    className="w-full gap-2"
+                    disabled={paymentTotal <= 0 || processingPayment}
+                    onClick={async () => {
+                      if (needsParentPhone) {
+                        const normalized = normalizePhone(parentPhoneInput);
+                        if (!normalized) {
+                          setPhoneError("Enter a valid Nigerian phone number (e.g. 08012345678).");
+                          return;
+                        }
+                      }
+
+                      setProcessingPayment(true);
+                      try {
+                        // Use payableFees (all terms), not unpaidFees (current term
+                        // only), so paying arrears from an earlier term works.
+                        const feePayments = payableFees
+                          .filter((f) => f && selectedFees[f.id])
+                          .map((f) => ({
+                            fee_item_id: f.id,
+                            amount: Math.min(
+                              Math.max(Number(feeAmounts[f.id] || 0), 0),
+                              Number(f.amount || 0) - Number(f.paid || 0)
+                            ),
+                          }))
+                          .filter((fp) => fp.amount > 0);
+
+                        const { data, error } = await supabase.functions.invoke("create-payment", {
+                          body: {
+                            school_slug: slug,
+                            session_token: studentSession?.token,
+                            fee_payments: feePayments,
+                            session_id: academicPeriods.selectedSessionId,
+                            term_id: academicPeriods.selectedTermId,
+                            ...(needsParentPhone ? { parent_phone: parentPhoneInput.trim() } : {}),
+                          },
+                        });
+
+                        if (error || !data?.dva?.account_number) {
+                          const msg =
+                            data?.error ||
+                            (await readFunctionsError(error, "Failed to generate transfer details. Please try again."));
+                          if (data?.code === "phone_required" || data?.code === "invalid_phone") {
+                            setPhoneError(msg);
+                          } else {
+                            toast.error(msg);
+                          }
+                          setProcessingPayment(false);
+                          return;
+                        }
+
+                        setVirtualAccount(data.dva);
+                        if (data.parent_phone) {
+                          setStudentData(feeItems, payments, { parent_phone: data.parent_phone });
+                        }
+                        setActiveTransfer({
+                          payment_id: data.payment_id ?? null,
+                          reference: data.reference,
+                          base_amount: Number(data.base_amount ?? basePaymentTotal),
+                          service_charge: Number(data.service_charge ?? serviceCharge),
+                          total_ngn: Number(data.total_ngn ?? paymentTotal),
+                          dva: data.dva,
+                        });
+                        setProcessingPayment(false);
+                      } catch (err) {
+                        console.error("Payment error:", err);
+                        toast.error("Something went wrong. Please try again.");
+                        setProcessingPayment(false);
+                      }
+                    }}
+                  >
+                    {processingPayment ? (
+                      <><Loader2 className="w-4 h-4 animate-spin" /> Generating account...</>
+                    ) : (
+                      <><CreditCard className="w-4 h-4" /> Pay {formatNaira(paymentTotal)}</>
+                    )}
+                  </Button>
                 </div>
               )}
-              <div className="flex items-center justify-between">
-                <span className="font-semibold">Total to Pay:</span>
-                <span className="text-xl font-bold text-primary">{formatNaira(paymentTotal)}</span>
-              </div>
-              <Button
-                className="w-full gap-2"
-                disabled={paymentTotal <= 0 || processingPayment}
-                onClick={async () => {
-                  setProcessingPayment(true);
-                  try {
-                    const feePayments = unpaidFees
-                      .filter((f) => f && selectedFees[f.id])
-                      .map((f) => ({
-                        fee_item_id: f.id,
-                        amount: Math.min(
-                          Math.max(Number(feeAmounts[f.id] || 0), 0),
-                          Number(f.amount || 0) - Number(f.paid || 0)
-                        ),
-                      }))
-                      .filter((fp) => fp.amount > 0);
-
-                    const { data, error } = await supabase.functions.invoke("create-payment", {
-                      body: {
-                        school_slug: slug,
-                        session_token: studentSession?.token,
-                        fee_payments: feePayments,
-                        session_id: academicPeriods.selectedSessionId,
-                        term_id: academicPeriods.selectedTermId,
-                        callback_url: `${window.location.origin}/school/${slug}/student`,
-                      },
-                    });
-
-                    if (error || !data?.authorization_url) {
-                      toast.error(
-                        data?.error || (await readFunctionsError(error, "Failed to start payment. Please try again."))
-                      );
-                      setProcessingPayment(false);
-                      return;
-                    }
-
-                    toast.success("Redirecting to secure checkout...");
-                    setPaymentOpen(false);
-                    window.location.href = data.authorization_url;
-                  } catch (err) {
-                    console.error("Payment error:", err);
-                    toast.error("Something went wrong. Please try again.");
-                    setProcessingPayment(false);
-                  }
-                }}
-              >
-                {processingPayment ? (
-                  <><Loader2 className="w-4 h-4 animate-spin" /> Processing...</>
-                ) : (
-                  <><CreditCard className="w-4 h-4" /> Pay {formatNaira(paymentTotal)}</>
-                )}
-              </Button>
-            </div>
+            </>
           )}
         </DialogContent>
       </Dialog>

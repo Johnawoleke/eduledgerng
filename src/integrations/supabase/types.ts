@@ -507,6 +507,27 @@ export type Database = {
         Update: never
         Relationships: []
       }
+      student_virtual_accounts: {
+        Row: {
+          account_name: string
+          account_number: string
+          active: boolean
+          bank_name: string
+          bank_slug: string
+          created_at: string
+          id: string
+          paystack_customer_code: string
+          paystack_customer_id: number | null
+          paystack_dedicated_account_id: number | null
+          school_id: string
+          student_id: string
+          subaccount_code: string
+          updated_at: string
+        }
+        Insert: never
+        Update: never
+        Relationships: []
+      }
       // student_sessions and student_auth_throttle (20260803120000) are
       // deliberately absent: RLS is enabled on both with NO policy, so they are
       // unreachable with the anon key and only the service-role edge functions
@@ -527,6 +548,7 @@ export type Database = {
           // Optional. When absent, create-payment synthesises a bouncing
           // address on a domain we own — see that function for why.
           parent_email: string | null
+          parent_phone: string | null
           // bcrypt digest. The hash_student_pin trigger (20260803110000) hashes
           // whatever is written here, so callers still assign a plaintext value
           // and the database stores the digest. Only verify_student_pin can
@@ -551,6 +573,7 @@ export type Database = {
           must_change_pin?: boolean | null
           name: string
           parent_email?: string | null
+          parent_phone?: string | null
           pin: string
           school_id: string
           session?: string | null
@@ -571,6 +594,7 @@ export type Database = {
           must_change_pin?: boolean | null
           name?: string
           parent_email?: string | null
+          parent_phone?: string | null
           pin?: string
           school_id?: string
           session?: string | null

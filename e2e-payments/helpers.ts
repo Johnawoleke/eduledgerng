@@ -135,11 +135,13 @@ export const loginStudent = async (): Promise<StudentSession> => {
 };
 
 export interface Pending {
+  paymentId: string | null;
   reference: string;
   totalKobo: number;
   baseNGN: number;
   feeId: string;
   feeName: string;
+  dvaAccountNumber: string;
 }
 
 /**
@@ -162,16 +164,19 @@ export const createPending = async (
     school_slug: SCHOOL_SLUG,
     session_token: session.token,
     fee_payments: [{ fee_item_id: fee.id, amount }],
+    parent_phone: "+2348012345678",
   });
-  if (status !== 200 || !body?.reference) {
+  if (status !== 200 || !body?.reference || !body?.dva?.account_number) {
     throw new Error(`create-payment failed (${status}): ${JSON.stringify(body).slice(0, 300)}`);
   }
   return {
+    paymentId: body.payment_id ?? null,
     reference: body.reference,
     totalKobo: Math.round(Number(body.total_ngn) * 100),
     baseNGN: Number(body.base_amount),
     feeId: fee.id,
     feeName: fee.name,
+    dvaAccountNumber: String(body.dva.account_number),
   };
 };
 
@@ -192,7 +197,31 @@ export const cleanup = async (references: string[]) => {
   await a.from("payments").delete().in("reference", references);
 };
 
-/** A Paystack charge.success body, shaped the way Paystack sends it. */
+/** A Paystack DVA charge.success webhook body (`channel: "dedicated_nuban"`). */
+export const dvaChargeSuccessBody = (
+  p: Pending,
+  amountKobo: number,
+  paystackRef = p.reference
+) => ({
+  event: "charge.success",
+  data: {
+    id: 1234567890,
+    reference: paystackRef,
+    status: "success",
+    amount: amountKobo,
+    currency: "NGN",
+    channel: "dedicated_nuban",
+    paid_at: new Date().toISOString(),
+    metadata: {},
+    authorization: {
+      channel: "dedicated_nuban",
+      receiver_bank_account_number: p.dvaAccountNumber,
+      receiver_bank: "Paystack-Titan",
+    },
+  },
+});
+
+/** A legacy Paystack Checkout charge.success body. */
 export const chargeSuccessBody = (p: Pending, amountKobo: number, metadata: unknown = {}) => ({
   event: "charge.success",
   data: {

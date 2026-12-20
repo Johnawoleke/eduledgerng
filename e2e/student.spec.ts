@@ -39,7 +39,7 @@ test.describe("Student payment flow", () => {
     });
   }
 
-  test("payment breakdown adds the 1% platform charge + gateway fee ON TOP of the fee", async ({ page }) => {
+  test("payment breakdown adds the ~1.5% DVA service charge ON TOP of the school fee", async ({ page }) => {
     const invocations: Invocation[] = [];
     await mockSupabase(page, invocations);
     await login(page);
@@ -49,43 +49,37 @@ test.describe("Student payment flow", () => {
     // Only the unpaid Tuition (₦5,000) is selectable; Books is already paid.
     await page.getByRole("checkbox").first().check();
 
-    // The school still receives the full ₦5,000 — the two charges are added on
-    // top of it, not taken out of it. The line that spelled this out was
-    // removed as clutter, so the breakdown itself has to carry the meaning:
-    // School Fees stays at the fee the school set, and the total exceeds it.
     const dialog = page.getByRole("dialog");
-    // Scoped to the School Fees ROW: ₦5,000 also appears as the term-group
-    // subtotal, and it is specifically this row that must equal the fee the
-    // school set for the "added on top" claim to hold.
     await expect(
       dialog.locator("div").filter({ hasText: /^School Fees₦5,000$/ })
     ).toBeVisible();
-    await expect(dialog.getByText("Platform Charge (1%)")).toBeVisible();
-    await expect(dialog.getByText("₦50", { exact: true })).toBeVisible(); // 1% of ₦5,000
-    await expect(dialog.getByText("Payment Processing Fee")).toBeVisible();
-    // Total is grossed up above base + platform, using Paystack's 1.5% + ₦100
-    // (the maths itself is covered by src/lib/gatewayMoney.test.ts).
-    await expect(page.getByRole("button", { name: /Pay ₦5,228\.43/ })).toBeVisible();
+    await expect(dialog.getByText(/Service & Transfer Charge/i)).toBeVisible();
+    await expect(dialog.getByText("₦76", { exact: true })).toBeVisible(); // ₦5,000 -> ₦5,076 whole Naira
+    await expect(page.getByRole("button", { name: /Pay ₦5,076/ })).toBeVisible();
   });
 
-  test("paying calls create-payment with the fee and redirects to checkout", async ({ page }) => {
+  test("paying collects parent phone once, calls create-payment, and shows the permanent DVA", async ({ page }) => {
     const invocations: Invocation[] = [];
     await mockSupabase(page, invocations);
     await login(page);
 
     await page.getByRole("button", { name: /^Pay ₦/ }).click();
     await page.getByRole("checkbox").first().check();
-    await page.getByRole("button", { name: /^Pay ₦/ }).click();
+    await page.getByLabel(/Parent\/Guardian Phone Number/i).fill("08012345678");
+    await page.getByRole("button", { name: /^Pay ₦5,076/ }).click();
 
-    // Redirected to the (stubbed) gateway checkout — never the real thing.
-    await expect(page.getByRole("heading", { name: "Gateway Stub Checkout" })).toBeVisible();
+    // Shows the student's permanent Paystack-Titan transfer details in the modal.
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.getByText("Transfer to Pay")).toBeVisible();
+    await expect(dialog.getByText("Paystack-Titan")).toBeVisible();
+    await expect(dialog.getByText("9652872022")).toBeVisible();
+    await expect(dialog.getByText("₦5,076")).toBeVisible();
 
     const created = invocations.find((i) => i.name === "create-payment");
     expect(created).toBeTruthy();
-    // Checkout is authorised by the session token — the student's password must
-    // never be sent again after login.
     expect(created!.body.session_token).toBe(SESSION_TOKEN);
     expect(created!.body).not.toHaveProperty("pin");
+    expect(created!.body.parent_phone).toBe("08012345678");
     const feePayments = created!.body.fee_payments as { fee_item_id: string; amount: number }[];
     expect(feePayments).toEqual([{ fee_item_id: "fee-tuition", amount: 5000 }]);
   });

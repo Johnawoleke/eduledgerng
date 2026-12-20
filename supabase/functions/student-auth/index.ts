@@ -133,11 +133,12 @@ serve(async (req) => {
       if (!rows || rows.length === 0) {
         return json({ error: "Your session has expired. Please log in again." }, 401);
       }
-      student = rows[0];
+      const verified = rows[0] as Record<string, unknown>;
       // A token is bound to one school; never let it read another tenant.
-      if (student.school_id !== school.id) {
+      if (verified.school_id !== school.id) {
         return json({ error: "Your session has expired. Please log in again." }, 401);
       }
+      student = verified;
     } else {
       const { data: rows, error } = await supabaseAdmin.rpc("verify_student_pin", {
         p_school_id: school.id,
@@ -151,7 +152,10 @@ serve(async (req) => {
       if (!rows || rows.length === 0) {
         return json({ error: "Invalid Student ID or password" }, 401);
       }
-      student = rows[0];
+      student = rows[0] as Record<string, unknown>;
+    }
+    if (!student) {
+      return json({ error: "Invalid Student ID or password" }, 401);
     }
 
     // --- First login: no data, no session, until the password is replaced -----
@@ -342,8 +346,48 @@ serve(async (req) => {
     // earlier. A student's total is a fact about them, so it must not change
     // depending on which dropdown they last touched.
     const owing = (allCharges || []).map(describe).filter((f) => f.amount - f.paid > 0);
+
+    // Best-effort lookup of parent_phone and permanent Paystack DVA so the
+    // dashboard knows upfront whether a phone number is needed on first pay
+    // and can display the student's transfer account. Never fail login if the
+    // DVA migration has not been applied yet.
+    let parentPhone: string | null = null;
+    let virtualAccount: {
+      bank_name: string;
+      account_number: string;
+      account_name: string;
+    } | null = null;
+    try {
+      const [phoneRes, dvaRes] = await Promise.all([
+        supabaseAdmin
+          .from("students")
+          .select("parent_phone")
+          .eq("id", student.id)
+          .maybeSingle(),
+        supabaseAdmin
+          .from("student_virtual_accounts")
+          .select("bank_name, account_number, account_name")
+          .eq("student_id", student.id)
+          .eq("active", true)
+          .maybeSingle(),
+      ]);
+      if (!phoneRes.error && phoneRes.data?.parent_phone) {
+        parentPhone = String(phoneRes.data.parent_phone);
+      }
+      if (!dvaRes.error && dvaRes.data?.account_number) {
+        virtualAccount = {
+          bank_name: String(dvaRes.data.bank_name),
+          account_number: String(dvaRes.data.account_number),
+          account_name: String(dvaRes.data.account_name),
+        };
+      }
+    } catch {
+      /* non-fatal during staged rollout */
+    }
+
     return json({
-      student,
+      student: { ...student, parent_phone: parentPhone },
+      virtual_account: virtualAccount,
       school,
       feeItems,
       arrears,

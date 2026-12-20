@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { computeCheckoutKobo, PLATFORM_FEE_RATE } from "@/lib/paystackFees";
+import { quoteCheckout, PARENT_CHARGE_DISPLAY_PCT } from "@/lib/gatewayMoney";
 
 const naira = (kobo: number): string =>
   new Intl.NumberFormat("en-NG", {
@@ -22,10 +22,8 @@ const Calculator = () => {
   const feeNGN = Math.max(Number(feeInput) || 0, 0);
   const students = Math.max(Math.floor(Number(studentsInput) || 0), 0);
 
-  const breakdown = useMemo(() => computeCheckoutKobo(feeNGN), [feeNGN]);
-  const { baseKobo, platformFeeKobo, processingFeeKobo, totalKobo } = breakdown;
-
-  const platformPct = (PLATFORM_FEE_RATE * 100).toFixed(0);
+  const breakdown = useMemo(() => quoteCheckout(feeNGN), [feeNGN]);
+  const { baseKobo, chargeKobo, totalKobo } = breakdown;
 
   return (
     <div className="min-h-screen bg-background">
@@ -63,9 +61,9 @@ const Calculator = () => {
             See exactly what everyone pays and receives
           </h1>
           <p className="text-muted-foreground max-w-xl mx-auto">
-            Your school receives the <strong>exact fee</strong> you set. The parent covers a small
-            gateway fee at checkout, and EduLedgerNG keeps a flat {platformPct}%. Nothing is
-            deducted from your school.
+            Your school receives the <strong>exact fee</strong> you set. Parents pay by bank
+            transfer to their child&apos;s dedicated account with a flat ~{PARENT_CHARGE_DISPLAY_PCT}%
+            all-in service and transfer charge. Nothing is deducted from your school.
           </p>
         </div>
 
@@ -103,26 +101,24 @@ const Calculator = () => {
         <Card className="mb-6 overflow-hidden">
           <div className="bg-primary/5 px-6 py-4 border-b">
             <div className="flex items-baseline justify-between gap-3 flex-wrap">
-              <span className="text-sm font-medium text-muted-foreground">Parent pays at checkout</span>
+              <span className="text-sm font-medium text-muted-foreground">Parent transfers</span>
               <span className="text-2xl font-bold text-primary">{naira(totalKobo)}</span>
             </div>
           </div>
           <CardContent className="pt-5 space-y-3">
             <Row label="Fee your school set" value={naira(baseKobo)} muted />
-            <Row label={`Platform fee (${platformPct}%)`} value={`+ ${naira(platformFeeKobo)}`} muted />
-            <Row label="Paystack gateway fee" value={`+ ${naira(processingFeeKobo)}`} muted />
+            <Row
+              label={`Service & transfer charge (~${PARENT_CHARGE_DISPLAY_PCT}%)`}
+              value={`+ ${naira(chargeKobo)}`}
+              muted
+              hint="Covers bank transfer processing and EduLedgerNG (rounded to whole Naira)"
+            />
             <div className="border-t pt-3 mt-1 space-y-3">
               <Row
                 label="Your school receives"
                 value={naira(baseKobo)}
                 highlight="school"
-                hint="Settled to your bank: the exact fee, nothing deducted"
-              />
-              <Row
-                label="EduLedgerNG keeps"
-                value={naira(platformFeeKobo)}
-                highlight="platform"
-                hint={`Flat ${platformPct}% of the fee`}
+                hint="Settled straight to your school bank account: 100% of the fee, nothing deducted"
               />
             </div>
           </CardContent>
@@ -141,7 +137,7 @@ const Calculator = () => {
                   value={naira(baseKobo * students)}
                 />
                 <Stat
-                  label="Parents pay in total"
+                  label="Parents transfer in total"
                   value={naira(totalKobo * students)}
                 />
               </div>
@@ -154,10 +150,10 @@ const Calculator = () => {
           <h2 className="font-semibold mb-3">How the model works</h2>
           <ul className="space-y-2.5 text-sm text-muted-foreground">
             {[
-              "You set your fees. Your school receives the exact amount, and we never deduct from it.",
-              `EduLedgerNG earns a flat ${platformPct}% per payment, added on top at checkout.`,
-              "Paystack's gateway fee (1.5% + ₦100, waived under ₦2,500, capped at ₦2,000) is also added on top, so the parent covers it.",
-              "No setup fee. No subscription. You only ever pay for what parents actually pay.",
+              "You set your fees. Your school receives 100% of the amount — nothing is deducted.",
+              "Each student gets a permanent bank transfer account number (Paystack-Titan) that parents can transfer to from any Nigerian bank app.",
+              `Parents pay a flat ~${PARENT_CHARGE_DISPLAY_PCT}% all-in service and transfer charge (covering both Paystack bank transfer processing and EduLedgerNG).`,
+              "No setup fee. No subscription. You only ever use what parents actually pay.",
             ].map((point) => (
               <li key={point} className="flex items-start gap-2">
                 <Check className="w-4 h-4 text-primary shrink-0 mt-0.5" />

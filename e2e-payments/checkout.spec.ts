@@ -21,19 +21,19 @@ suite("create-payment against the real Paystack test API", () => {
   beforeAll(async () => { session = await loginStudent(); });
   afterAll(async () => { await cleanup(created); });
 
-  it("returns a real Paystack checkout URL", async () => {
+  it("returns a real Paystack DVA account number", async () => {
     const p = await createPending(session);
     created.push(p.reference);
-    // Proves the school's subaccount resolved and Paystack accepted the
-    // initialize. A cached subaccount from a different key fails right here.
     const { body } = await callFunction("create-payment", {
       school_slug: SCHOOL_SLUG,
       session_token: session.token,
       fee_payments: [{ fee_item_id: p.feeId, amount: 100 }],
+      parent_phone: "+2348012345678",
     });
     created.push(body.reference);
-    expect(body.authorization_url).toMatch(/^https:\/\/checkout\.paystack\.com\//);
-    expect(body.gateway).toBe("paystack");
+    expect(body.mode).toBe("dva");
+    expect(body.gateway).toBe("paystack_dva");
+    expect(body.dva?.account_number).toMatch(/^\d{10}$/);
   });
 
   it("charges the parent MORE than the school receives, never less", async () => {
@@ -67,6 +67,7 @@ suite("create-payment against the real Paystack test API", () => {
       school_slug: SCHOOL_SLUG,
       session_token: session.token,
       fee_payments: [{ fee_item_id: fee.id, amount: owed + 999_999 }],
+      parent_phone: "+2348012345678",
     });
     created.push(body.reference);
     expect(Number(body.base_amount)).toBe(owed);

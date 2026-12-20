@@ -280,8 +280,8 @@ const LandingPage = () => {
           <p className="text-sm font-semibold uppercase tracking-wide text-primary mb-2">Pricing</p>
           <h2 className="text-2xl sm:text-3xl font-bold mb-4 text-balance">Your school pays nothing</h2>
           <p className="text-muted-foreground mb-8 max-w-md mx-auto">
-            No setup fee. No subscription. Parents pay a small processing fee at checkout. Your
-            school pays nothing.
+            No setup fee. No subscription. Parents pay a flat 1.5% service and transfer charge.
+            Your school pays nothing.
           </p>
           <ul className="flex flex-col sm:flex-row items-center justify-center gap-4 sm:gap-8 mb-8 text-sm font-medium">
             {["No setup fee", "No subscription", "No cost to your school"].map((point) => (

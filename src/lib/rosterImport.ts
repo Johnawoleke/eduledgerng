@@ -17,6 +17,7 @@
 // rules rather than quietly loosening them.
 
 import { NIGERIAN_CLASSES } from "./classes";
+import { normalizePhone } from "./phone";
 
 export type RejectReason = "missing_name" | "missing_class" | "unknown_class";
 
@@ -29,6 +30,7 @@ export interface AcceptedRow {
   name: string;
   className: string;
   parentEmail: string | null;
+  parentPhone: string | null;
 }
 
 export interface RejectedRow {
@@ -115,7 +117,12 @@ export const parseRosterRows = (rows: RosterRow[]): RosterParseResult => {
       row.email || row.parentsemail || row.parentguardianemail || "";
     const parentEmail = EMAIL_RE.test(rawEmail.trim()) ? rawEmail.trim().toLowerCase() : null;
 
-    accepted.push({ line, name: rawName, className, parentEmail });
+    const rawPhone =
+      row.parentphone || row.parent_phone || row.guardianphone ||
+      row.phone || row.phonenumber || row.parentsphone || row.parentguardianphone || "";
+    const parentPhone = normalizePhone(rawPhone);
+
+    accepted.push({ line, name: rawName, className, parentEmail, parentPhone });
   });
 
   return { accepted, rejected };
@@ -192,33 +199,33 @@ export const rejectedRowsCsv = (rejected: RejectedRow[]): string => {
  * parseRosterRows would report back as a reject. A school that fills the names
  * in and uploads it unchanged must succeed. rosterImport.test.ts asserts that.
  */
-const TEMPLATE_STUDENTS: Record<string, [string, string][]> = {
-  Creche: [["Bassey Ubong", "ubong.parent@example.com"], ["Adeniyi Simi", ""]],
-  "KG 1": [["Afolabi Tomiwa", "tomiwa.parent@example.com"], ["Nnadi Chiamaka", "chiamaka.parent@example.com"]],
-  "KG 2": [["Suleiman Aminu", "aminu.parent@example.com"], ["Igwe Adaeze", ""]],
-  "Nursery 1": [["Adeyemi Tobi", "tobi.parent@example.com"], ["Okonkwo Chidera Amara", "chidera.parent@example.com"]],
-  "Nursery 2": [["Ibrahim Zainab", "zainab.parent@example.com"], ["Eze Nnamdi", ""]],
-  "Nursery 3": [["Okeke Zara", "zara.parent@example.com"], ["Lawal Idris", "idris.parent@example.com"]],
-  "Primary 1": [["Bello Aisha", "aisha.parent@example.com"], ["Adeleke Seun", "seun.parent@example.com"]],
-  "Primary 2": [["Musa Fatima", "fatima.parent@example.com"], ["Obi Somtochukwu", "somto.parent@example.com"]],
-  "Primary 3": [["Lawal Halima", "halima.parent@example.com"], ["Nwosu Ifeanyi", "ifeanyi.parent@example.com"]],
-  "Primary 4": [["Adebayo Kemi", "kemi.parent@example.com"], ["Yusuf Abdulmalik", ""]],
-  "Primary 5": [["Okafor Chinedu", "chinedu.parent@example.com"], ["Balogun Tolulope", "tolu.parent@example.com"]],
-  "Primary 6": [["Danjuma Grace", "grace.parent@example.com"], ["Uche Amaka", "amaka.parent@example.com"]],
-  JSS1: [["Ogunleye Damilola", "damilola.parent@example.com"], ["Sani Maryam Hauwa", "maryam.parent@example.com"]],
-  JSS2: [["Emeka Chukwuemeka", "emeka.parent@example.com"], ["Aliyu Hauwa", ""]],
-  JSS3: [["Oladipo Bukola", "bukola.parent@example.com"], ["Etim Ekaette", "ekaette.parent@example.com"]],
-  SSS1: [["Abubakar Yusuf", "yusuf.parent@example.com"], ["Nwachukwu Ngozi", "ngozi.parent@example.com"]],
-  SSS2: [["Adesina Folake", "folake.parent@example.com"], ["Garba Ismail", "ismail.parent@example.com"]],
-  SSS3: [["Okoro Chibuzo", "chibuzo.parent@example.com"], ["Salami Rukayat", ""]],
+const TEMPLATE_STUDENTS: Record<string, [string, string, string][]> = {
+  Creche: [["Bassey Ubong", "ubong.parent@example.com", "08012345601"], ["Adeniyi Simi", "", ""]],
+  "KG 1": [["Afolabi Tomiwa", "tomiwa.parent@example.com", "08012345602"], ["Nnadi Chiamaka", "chiamaka.parent@example.com", ""]],
+  "KG 2": [["Suleiman Aminu", "aminu.parent@example.com", "08012345603"], ["Igwe Adaeze", "", "08012345604"]],
+  "Nursery 1": [["Adeyemi Tobi", "tobi.parent@example.com", "08012345605"], ["Okonkwo Chidera Amara", "chidera.parent@example.com", ""]],
+  "Nursery 2": [["Ibrahim Zainab", "zainab.parent@example.com", "08012345606"], ["Eze Nnamdi", "", ""]],
+  "Nursery 3": [["Okeke Zara", "zara.parent@example.com", "08012345607"], ["Lawal Idris", "idris.parent@example.com", ""]],
+  "Primary 1": [["Bello Aisha", "aisha.parent@example.com", "08012345608"], ["Adeleke Seun", "seun.parent@example.com", ""]],
+  "Primary 2": [["Musa Fatima", "fatima.parent@example.com", "08012345609"], ["Obi Somtochukwu", "somto.parent@example.com", ""]],
+  "Primary 3": [["Lawal Halima", "halima.parent@example.com", "08012345610"], ["Nwosu Ifeanyi", "ifeanyi.parent@example.com", ""]],
+  "Primary 4": [["Adebayo Kemi", "kemi.parent@example.com", "08012345611"], ["Yusuf Abdulmalik", "", ""]],
+  "Primary 5": [["Okafor Chinedu", "chinedu.parent@example.com", "08012345612"], ["Balogun Tolulope", "tolu.parent@example.com", ""]],
+  "Primary 6": [["Danjuma Grace", "grace.parent@example.com", "08012345613"], ["Uche Amaka", "amaka.parent@example.com", ""]],
+  JSS1: [["Ogunleye Damilola", "damilola.parent@example.com", "08012345614"], ["Sani Maryam Hauwa", "maryam.parent@example.com", ""]],
+  JSS2: [["Emeka Chukwuemeka", "emeka.parent@example.com", "08012345615"], ["Aliyu Hauwa", "", ""]],
+  JSS3: [["Oladipo Bukola", "bukola.parent@example.com", "08012345616"], ["Etim Ekaette", "ekaette.parent@example.com", ""]],
+  SSS1: [["Abubakar Yusuf", "yusuf.parent@example.com", "08012345617"], ["Nwachukwu Ngozi", "ngozi.parent@example.com", ""]],
+  SSS2: [["Adesina Folake", "folake.parent@example.com", "08012345618"], ["Garba Ismail", "ismail.parent@example.com", ""]],
+  SSS3: [["Okoro Chibuzo", "chibuzo.parent@example.com", "08012345619"], ["Salami Rukayat", "", ""]],
 };
 
 export const rosterTemplateCsv = (): string => {
   const esc = (v: string) => (/[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
   const rows = NIGERIAN_CLASSES.flatMap((className) =>
-    (TEMPLATE_STUDENTS[className] ?? []).map(([name, email]) =>
-      [name, className, email].map(esc).join(",")
+    (TEMPLATE_STUDENTS[className] ?? []).map(([name, email, phone]) =>
+      [name, className, email, phone].map(esc).join(",")
     )
   );
-  return ["name,class,parent_email", ...rows].join("\n");
+  return ["name,class,parent_email,parent_phone", ...rows].join("\n");
 };

@@ -74,15 +74,24 @@ export async function mockSupabase(page: Page, invocations: Invocation[] = []): 
           session_expires_at: new Date(Date.now() + 12 * 60 * 60 * 1000).toISOString(),
         });
       }
-      // Paystack is the routed gateway; create-payment is gateway-agnostic.
+      // Paystack DVA is the live payment flow.
       if (name === "create-payment") {
         return json({
-          authorization_url: "http://localhost:8080/e2e/gateway-stub",
-          gateway: "paystack",
-          reference: "EDU-PS-E2E-TEST",
+          mode: "dva",
+          gateway: "paystack_dva",
+          payment_id: "pay-dva-e2e-1",
+          reference: "EDU-DVA-E2E-TEST",
           base_amount: 5000,
-          processing_fee: 178.43,
-          total_ngn: 5228.43,
+          service_charge: 76,
+          processing_fee: 50.76,
+          platform_fee: 24.37,
+          total_ngn: 5076,
+          parent_phone: "+2348012345678",
+          dva: {
+            bank_name: "Paystack-Titan",
+            account_number: "9652872022",
+            account_name: "EDULEDGERNG/ADA TEST",
+          },
         });
       }
       if (name === "verify-payment") return json({ success: false, status: "pending" });

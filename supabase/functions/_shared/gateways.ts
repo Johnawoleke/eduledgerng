@@ -1,54 +1,20 @@
-// Gateway adapters. One object per provider behind a common interface, so the
-// payment edge functions never name a provider directly.
+// Gateway adapters for Paystack (Dedicated Virtual Accounts + Subaccounts).
 //
-// Paystack is the only adapter. Squad lived here from 2026-08-06 to 2026-08-17
-// and was removed without ever settling a payment — no school ever completed
-// sub-merchant provisioning, so no historical row references it.
-//
-// The interface is kept rather than inlined into create-payment because adding
-// Paystack for Education means a rate in gatewayMoney.ts plus a selectGateway()
-// threshold, and payments.gateway already records the provider per row so
-// verify and the webhook route correctly on their own.
-//
-// Backend only — this talks to provider APIs and reads secrets. The money maths
+// Backend only — talks to Paystack's API and reads secrets. The money maths
 // lives in _shared/gatewayMoney.ts, which is mirrored to the frontend.
-import type { GatewayId } from "./gatewayMoney.ts";
+import {
+  SUBACCOUNT_PERCENTAGE_CHARGE,
+  type GatewayId,
+} from "./gatewayMoney.ts";
 import { matchBankCode, type BankRef } from "./bankNames.ts";
 import { isTerminalFailure } from "./paymentOutcome.ts";
 
 export { matchBankCode, normaliseBankName, type BankRef } from "./bankNames.ts";
 
-export interface InitArgs {
-  reference: string;
-  /** Total to charge the parent, in kobo. */
-  amountKobo: number;
-  /** The platform's cut, in kobo — kept by us, not the school. */
-  platformFeeKobo: number;
-  email: string;
-  customerName?: string;
-  callbackUrl?: string;
-  /** The school's settlement account at this gateway, if provisioned. */
-  settlementAccountId?: string;
-  metadata: Record<string, unknown>;
-}
-
-export interface InitResult {
-  checkoutUrl: string;
-  raw: unknown;
-}
-
 export interface VerifyResult {
-  /** Did the payment succeed? */
   success: boolean;
-  /**
-   * Is the attempt terminally over with no money coming? Distinct from
-   * `!success`, which is also true while a charge is still in flight — see
-   * isTerminalFailure.
-   */
   failed: boolean;
-  /** Provider's own status string, for logging. */
   status: string;
-  /** What was actually collected, in kobo. Null when the provider doesn't say. */
   amountPaidKobo: number | null;
   metadata: Record<string, unknown>;
   raw: unknown;
@@ -59,202 +25,358 @@ export interface SettlementArgs {
   accountNumber: string;
   accountName: string;
   bankName: string;
-  /** Resolved bank code, when the caller already has one. */
   bankCode?: string;
 }
 
-export interface Gateway {
-  id: GatewayId;
-  /** Reference prefix, so a reference is traceable to its gateway by eye. */
-  refPrefix: string;
-  secret(): string | undefined;
-  initialize(args: InitArgs): Promise<InitResult>;
-  verify(reference: string): Promise<VerifyResult>;
-  /** Verify a webhook's signature against the raw body. */
-  verifyWebhook(rawBody: string, headers: Headers): Promise<boolean>;
-  /** Pull the useful bits out of a webhook payload. */
-  parseWebhook(payload: Record<string, unknown>): {
-    event: string;
-    reference: string;
-    success: boolean;
-    failed: boolean;
-    amountPaidKobo: number | null;
-    metadata: Record<string, unknown>;
-  };
-  /** Create the school's settlement account. Returns the provider's id for it. */
-  createSettlementAccount(args: SettlementArgs): Promise<{ id: string; extra?: Record<string, unknown> }>;
+export interface DedicatedAccountInfo {
+  customerId: number | null;
+  customerCode: string;
+  dedicatedAccountId: number | null;
+  bankName: string;
+  bankSlug: string;
+  accountNumber: string;
+  accountName: string;
 }
 
-// ---------------------------------------------------------------------------
-// Shared helpers
-// ---------------------------------------------------------------------------
-
-const constantTimeEqual = (a: string, b: string): boolean => {
-  if (a.length !== b.length) return false;
-  let mismatch = 0;
-  for (let i = 0; i < a.length; i++) mismatch |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return mismatch === 0;
-};
-
-const hmacHex = async (
-  secret: string,
-  payload: string,
-  hash: "SHA-256" | "SHA-512"
-): Promise<string> => {
-  const enc = new TextEncoder();
-  const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash }, false, ["sign"]);
-  const buf = await crypto.subtle.sign("HMAC", key, enc.encode(payload));
-  return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, "0")).join("");
-};
-
-
-// ---------------------------------------------------------------------------
-// Paystack — retained, currently unrouted. Ready for Paystack for Education.
-// ---------------------------------------------------------------------------
+export interface DvaTransaction {
+  reference: string;
+  amountPaidKobo: number;
+  paidAt: string | null;
+  receiverAccountNumber: string | null;
+  customerCode: string | null;
+  raw: Record<string, unknown>;
+}
 
 const PAYSTACK_API = "https://api.paystack.co";
 
-export const paystack: Gateway = {
-  id: "paystack",
-  refPrefix: "EDU-PS",
-  secret: () => Deno.env.get("PAYSTACK_SECRET_KEY"),
+const requirePaystackKey = (): string => {
+  const key = Deno.env.get("PAYSTACK_SECRET_KEY");
+  if (!key) throw new Error("PAYSTACK_SECRET_KEY not set");
+  return key;
+};
 
-  async initialize(args) {
-    const key = this.secret();
-    if (!key) throw new Error("PAYSTACK_SECRET_KEY not set");
+export const paystackSecret = (): string | undefined =>
+  Deno.env.get("PAYSTACK_SECRET_KEY");
 
-    const body: Record<string, unknown> = {
-      email: args.email,
-      amount: args.amountKobo,
-      currency: "NGN",
-      reference: args.reference,
-      callback_url: args.callbackUrl,
-      metadata: args.metadata,
-    };
-    if (args.settlementAccountId) {
-      body.subaccount = args.settlementAccountId;
-      body.transaction_charge = args.platformFeeKobo;
-      body.bearer = "subaccount";
-    }
+/** Where a school's Paystack subaccount code lives in school_settlement.settings. */
+export const settlementKey = (_id?: GatewayId): string => "paystack_subaccount_code";
 
-    const res = await fetch(`${PAYSTACK_API}/transaction/initialize`, {
-      method: "POST",
+// ---------------------------------------------------------------------------
+// Subaccounts (1.48% platform share; main account bears Paystack's DVA fee)
+// ---------------------------------------------------------------------------
+
+/**
+ * Ensure an existing Paystack subaccount carries the target `percentage_charge`
+ * (1.48% for the DVA split model).
+ *
+ * Only sends PUT when the stored rate actually differs, because Paystack resets
+ * `is_verified` whenever a subaccount is updated.
+ */
+export const ensureSubaccountPercentage = async (
+  subaccountCode: string,
+  expectedPct = SUBACCOUNT_PERCENTAGE_CHARGE
+): Promise<{ updated: boolean; verified: boolean | null }> => {
+  const key = requirePaystackKey();
+  const getRes = await fetch(
+    `${PAYSTACK_API}/subaccount/${encodeURIComponent(subaccountCode)}`,
+    { headers: { Authorization: `Bearer ${key}` } }
+  );
+  const getData = await getRes.json();
+  if (!getRes.ok || !getData?.data) {
+    throw new Error(getData?.message || "Could not verify school settlement subaccount");
+  }
+
+  const currentPct = Number(getData.data.percentage_charge);
+  const verified = typeof getData.data.is_verified === "boolean" ? getData.data.is_verified : null;
+  if (Number.isFinite(currentPct) && Math.abs(currentPct - expectedPct) < 0.001) {
+    return { updated: false, verified };
+  }
+
+  const putRes = await fetch(
+    `${PAYSTACK_API}/subaccount/${encodeURIComponent(subaccountCode)}`,
+    {
+      method: "PUT",
       headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    const data = await res.json();
-    const url = data?.data?.authorization_url;
-    if (!res.ok || !url) throw new Error(data?.message || "Paystack could not start the payment");
-    return { checkoutUrl: url, raw: data };
-  },
-
-  async verify(reference) {
-    const key = this.secret();
-    if (!key) throw new Error("PAYSTACK_SECRET_KEY not set");
-    const res = await fetch(
-      `${PAYSTACK_API}/transaction/verify/${encodeURIComponent(reference)}`,
-      { headers: { Authorization: `Bearer ${key}` } }
-    );
-    const data = await res.json();
-    const d = data?.data ?? {};
-    const status = String(d.status ?? "unknown");
-    return {
-      success: status === "success",
-      failed: isTerminalFailure(status),
-      status,
-      amountPaidKobo: Number.isFinite(Number(d.amount)) ? Number(d.amount) : null,
-      metadata: (d.metadata ?? {}) as Record<string, unknown>,
-      raw: data,
-    };
-  },
-
-  async verifyWebhook(rawBody, headers) {
-    const key = this.secret();
-    if (!key) return false;
-    const provided = (headers.get("x-paystack-signature") || "").trim();
-    if (!provided) return false;
-    const expected = await hmacHex(key, rawBody, "SHA-512");
-    return constantTimeEqual(expected, provided);
-  },
-
-  parseWebhook(payload) {
-    const event = String(payload.event ?? "");
-    const d = (payload.data ?? {}) as Record<string, unknown>;
-    const status = String(d.status ?? "");
-    return {
-      event: event || status || "unknown",
-      reference: String(d.reference ?? ""),
-      success: event === "charge.success" && status === "success",
-      failed: event === "charge.failed" || isTerminalFailure(status),
-      amountPaidKobo: Number.isFinite(Number(d.amount)) ? Number(d.amount) : null,
-      metadata: (d.metadata ?? {}) as Record<string, unknown>,
-    };
-  },
-
-  async createSettlementAccount(args) {
-    const key = this.secret();
-    if (!key) throw new Error("PAYSTACK_SECRET_KEY not set");
-    if (!args.bankCode) throw new Error("A bank code is required to create a Paystack subaccount");
-
-    // Reuse a subaccount that already points at this bank account.
-    //
-    // Every NEW subaccount starts unverified, and Paystack holds its first
-    // payout INDEFINITELY until someone clicks Verify in the dashboard — there
-    // is no API for it, deliberately, because an automatable fraud check
-    // protects nobody. So a duplicate is not merely untidy: it is another
-    // manual step before that school can be paid, and settlement follows
-    // whichever subaccount the transaction actually used.
-    //
-    // God's Pillar College already has two identical live subaccounts from the
-    // cached code being cleared and re-provisioned twice.
-    const existing = await findSubaccount(key, args.accountNumber, args.bankCode);
-    if (existing) {
-      return { id: existing, extra: { paystack_bank_code: args.bankCode } };
+      body: JSON.stringify({ percentage_charge: expectedPct }),
     }
+  );
+  const putData = await putRes.json();
+  if (!putRes.ok || putData?.status === false) {
+    throw new Error(putData?.message || "Could not update school subaccount split percentage");
+  }
+  return { updated: true, verified: false };
+};
 
-    const res = await fetch(`${PAYSTACK_API}/subaccount`, {
+/**
+ * Create (or reuse) a school's Paystack subaccount configured for DVA splits
+ * (`percentage_charge: 1.48`).
+ *
+ * Reuses an existing subaccount pointing at the same account number so we do
+ * not create duplicate subaccounts that each require a manual Verify click in
+ * Paystack's dashboard.
+ */
+export const createSettlementAccount = async (
+  args: SettlementArgs
+): Promise<{ id: string; extra: Record<string, unknown> }> => {
+  const key = requirePaystackKey();
+  if (!args.bankCode) throw new Error("A bank code is required to create a Paystack subaccount");
+
+  const existing = await findSubaccount(key, args.accountNumber);
+  if (existing) {
+    await ensureSubaccountPercentage(existing, SUBACCOUNT_PERCENTAGE_CHARGE);
+    return {
+      id: existing,
+      extra: {
+        paystack_bank_code: args.bankCode,
+        paystack_subaccount_pct: SUBACCOUNT_PERCENTAGE_CHARGE,
+      },
+    };
+  }
+
+  const res = await fetch(`${PAYSTACK_API}/subaccount`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      business_name: args.schoolName,
+      settlement_bank: args.bankCode,
+      account_number: args.accountNumber,
+      percentage_charge: SUBACCOUNT_PERCENTAGE_CHARGE,
+    }),
+  });
+  const data = await res.json();
+  const code = data?.data?.subaccount_code;
+  if (!res.ok || !code) {
+    throw new Error(data?.message || "Paystack could not create the school's subaccount");
+  }
+  return {
+    id: String(code),
+    extra: {
+      paystack_bank_code: args.bankCode,
+      paystack_subaccount_pct: SUBACCOUNT_PERCENTAGE_CHARGE,
+    },
+  };
+};
+
+// ---------------------------------------------------------------------------
+// Dedicated Virtual Accounts (one permanent Paystack-Titan NUBAN per student)
+// ---------------------------------------------------------------------------
+
+/** Split a full student name into Paystack's required first_name + last_name. */
+export const splitStudentName = (
+  fullName: string,
+  fallbackLast = "Student"
+): { firstName: string; lastName: string } => {
+  const parts = String(fullName || "").trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return { firstName: "Student", lastName: fallbackLast };
+  if (parts.length === 1) return { firstName: parts[0], lastName: fallbackLast };
+  return { firstName: parts[0], lastName: parts.slice(1).join(" ") };
+};
+
+/**
+ * Create (or update) a Paystack customer for one student.
+ *
+ * The customer email MUST be unique per student (not the parent's email) so
+ * siblings sharing a parent email each receive their own distinct DVA NUBAN
+ * and webhook reconciliation always knows which student was paid for.
+ */
+export const ensurePaystackCustomer = async (args: {
+  email: string;
+  firstName: string;
+  lastName: string;
+  phone: string;
+  metadata?: Record<string, unknown>;
+}): Promise<{ customerId: number | null; customerCode: string }> => {
+  const key = requirePaystackKey();
+  const res = await fetch(`${PAYSTACK_API}/customer`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      email: args.email,
+      first_name: args.firstName,
+      last_name: args.lastName,
+      phone: args.phone,
+      metadata: args.metadata ?? {},
+    }),
+  });
+  const data = await res.json();
+  const code = data?.data?.customer_code;
+  if (!res.ok || !code) {
+    throw new Error(data?.message || "Could not create Paystack customer for student");
+  }
+
+  // If the customer already existed before (e.g. phone was previously missing),
+  // ensure phone + name are set before assigning the DVA.
+  if (!data?.data?.phone || data.data.phone !== args.phone) {
+    await fetch(`${PAYSTACK_API}/customer/${encodeURIComponent(String(code))}`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        first_name: args.firstName,
+        last_name: args.lastName,
+        phone: args.phone,
+      }),
+    });
+  }
+
+  const id = Number(data?.data?.id);
+  return {
+    customerId: Number.isFinite(id) ? id : null,
+    customerCode: String(code),
+  };
+};
+
+/**
+ * Bind (or re-bind) a Paystack DVA to a school's subaccount. Called whenever a
+ * school changes its settlement bank so existing student DVAs immediately route
+ * to the new subaccount.
+ */
+export const updateDedicatedAccountSplit = async (
+  accountNumber: string,
+  subaccountCode: string
+): Promise<void> => {
+  const key = requirePaystackKey();
+  const res = await fetch(`${PAYSTACK_API}/dedicated_account/split`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      account_number: accountNumber,
+      subaccount: subaccountCode,
+    }),
+  });
+  const data = await res.json();
+  if (!res.ok || data?.status === false) {
+    throw new Error(data?.message || "Could not attach school subaccount to virtual account");
+  }
+};
+
+/**
+ * Provision a permanent Paystack Dedicated Virtual Account for a student and
+ * bind it directly to the school's Paystack subaccount.
+ *
+ * Uses `test-bank` under `sk_test_...` (Paystack's sandbox bank) and
+ * `titan-paystack` (falling back to `wema-bank`) under `sk_live_...`.
+ */
+export const createDedicatedAccount = async (args: {
+  customerId: number | null;
+  customerCode: string;
+  subaccountCode: string;
+}): Promise<DedicatedAccountInfo> => {
+  const key = requirePaystackKey();
+  const banksToTry = key.startsWith("sk_test_")
+    ? ["test-bank"]
+    : ["titan-paystack", "wema-bank"];
+
+  let lastError = "Could not create virtual account";
+
+  for (const preferredBank of banksToTry) {
+    const res = await fetch(`${PAYSTACK_API}/dedicated_account`, {
       method: "POST",
       headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
       body: JSON.stringify({
-        business_name: args.schoolName,
-        settlement_bank: args.bankCode,
-        account_number: args.accountNumber,
-        percentage_charge: 0,
+        customer: args.customerCode,
+        preferred_bank: preferredBank,
+        subaccount: args.subaccountCode,
       }),
     });
     const data = await res.json();
-    const code = data?.data?.subaccount_code;
-    if (!res.ok || !code) {
-      throw new Error(data?.message || "Paystack could not create the school's subaccount");
+    const d = data?.data;
+    if (res.ok && d?.account_number) {
+      const accountNumber = String(d.account_number);
+      // Belt-and-suspenders: if Paystack returned an existing DVA whose split
+      // points elsewhere, ensure it is bound to this school's current subaccount.
+      const boundSub = d?.split_config?.subaccount;
+      if (boundSub !== args.subaccountCode) {
+        await updateDedicatedAccountSplit(accountNumber, args.subaccountCode);
+      }
+      const dvaId = Number(d.id);
+      return {
+        customerId: args.customerId,
+        customerCode: args.customerCode,
+        dedicatedAccountId: Number.isFinite(dvaId) ? dvaId : null,
+        bankName: String(d?.bank?.name || (preferredBank === "titan-paystack" ? "Paystack-Titan" : "Wema Bank")),
+        bankSlug: String(d?.bank?.slug || preferredBank),
+        accountNumber,
+        accountName: String(d?.account_name || ""),
+      };
     }
-    return { id: String(code), extra: { paystack_bank_code: args.bankCode } };
-  },
+    lastError = String(data?.message || lastError);
+  }
+
+  throw new Error(lastError);
 };
 
-export const GATEWAY_ADAPTERS: Record<GatewayId, Gateway> = { paystack };
+// ---------------------------------------------------------------------------
+// Verification & Transaction Lookup
+// ---------------------------------------------------------------------------
 
-export const gatewayFor = (id: GatewayId): Gateway => GATEWAY_ADAPTERS[id] ?? paystack;
+/** Verify a single legacy/checkout transaction by reference. */
+export const verifyPaystackReference = async (reference: string): Promise<VerifyResult> => {
+  const key = requirePaystackKey();
+  const res = await fetch(
+    `${PAYSTACK_API}/transaction/verify/${encodeURIComponent(reference)}`,
+    { headers: { Authorization: `Bearer ${key}` } }
+  );
+  const data = await res.json();
+  const d = data?.data ?? {};
+  const status = String(d.status ?? "unknown");
+  return {
+    success: status === "success",
+    failed: isTerminalFailure(status),
+    status,
+    amountPaidKobo: Number.isFinite(Number(d.amount)) ? Number(d.amount) : null,
+    metadata: (d.metadata ?? {}) as Record<string, unknown>,
+    raw: data,
+  };
+};
 
 /**
- * Where a school's settlement account id lives in schools.settings, per gateway.
- *
- * Keyed per provider rather than one shared "settlement_account" so that adding
- * a gateway never clobbers another's cached id when routing changes. That is
- * why the two schools provisioned before the Squad episode still hold valid
- * paystack_subaccount_code values today and need no re-provisioning.
- *
- * Keep the guard_school_settlement_settings trigger's protected-key list in
- * step with this (migration 20260806110000).
+ * Fetch recent successful DVA transfers for a Paystack customer. Used by
+ * verify-payment as a fallback if a parent clicks "I've paid" before the
+ * webhook arrives.
  */
-export const settlementKey = (_id: GatewayId): string => "paystack_subaccount_code";
+export const listRecentDvaTransactions = async (
+  customerId: number,
+  sinceIso?: string
+): Promise<DvaTransaction[]> => {
+  const key = requirePaystackKey();
+  const url = new URL(`${PAYSTACK_API}/transaction`);
+  url.searchParams.set("customer", String(customerId));
+  url.searchParams.set("status", "success");
+  url.searchParams.set("perPage", "10");
+  if (sinceIso) url.searchParams.set("from", sinceIso);
 
-/**
- * Every Nigerian bank Paystack publishes, following the cursor to the end.
- *
- * The NGN list runs well past one page once fintechs and microfinance banks are
- * included. The previous single `perPage=100` request truncated it silently, so
- * a school banking anywhere past the cut could not be matched at all.
- */
+  const res = await fetch(url.toString(), {
+    headers: { Authorization: `Bearer ${key}` },
+  });
+  const data = await res.json();
+  if (!res.ok || !Array.isArray(data?.data)) return [];
+
+  const out: DvaTransaction[] = [];
+  for (const row of data.data) {
+    if (String(row?.status) !== "success") continue;
+    const ch = String(row?.channel || row?.authorization?.channel || "");
+    if (ch !== "dedicated_nuban") continue;
+    const ref = String(row?.reference || "");
+    const amt = Number(row?.amount);
+    if (!ref || !Number.isFinite(amt) || amt <= 0) continue;
+    out.push({
+      reference: ref,
+      amountPaidKobo: amt,
+      paidAt: row?.paid_at ? String(row.paid_at) : null,
+      receiverAccountNumber: row?.authorization?.receiver_bank_account_number
+        ? String(row.authorization.receiver_bank_account_number)
+        : null,
+      customerCode: row?.customer?.customer_code ? String(row.customer.customer_code) : null,
+      raw: row as Record<string, unknown>,
+    });
+  }
+  return out;
+};
+
+// ---------------------------------------------------------------------------
+// Bank lookup & Subaccount inspection
+// ---------------------------------------------------------------------------
+
 const fetchNigerianBanks = async (key: string): Promise<BankRef[]> => {
   const banks: BankRef[] = [];
   let next: string | null = null;
@@ -277,17 +399,9 @@ const fetchNigerianBanks = async (key: string): Promise<BankRef[]> => {
   return banks;
 };
 
-/**
- * An existing subaccount for this exact bank account, or null.
- *
- * Paystack has no filter for this, so the list is paged through and matched
- * locally. It runs only when a school has no cached settlement code — first
- * payment, or straight after a bank-details change — never on the hot path.
- */
 const findSubaccount = async (
   key: string,
-  accountNumber: string,
-  bankCode: string
+  accountNumber: string
 ): Promise<string | null> => {
   const wanted = String(accountNumber).replace(/\D/g, "");
   if (!wanted) return null;
@@ -305,9 +419,6 @@ const findSubaccount = async (
 
     for (const row of rows) {
       const acct = String(row?.account_number ?? "").replace(/\D/g, "");
-      // settlement_bank comes back as a NAME here but is sent as a CODE, so the
-      // account number is the reliable half. Two schools sharing an account
-      // number would already be the same settlement destination.
       if (acct && acct === wanted && row?.subaccount_code) {
         return String(row.subaccount_code);
       }
@@ -332,14 +443,8 @@ export const subaccountVerified = async (
   return typeof v === "boolean" ? v : null;
 };
 
-/** Resolve a Nigerian bank name to the code a gateway expects. */
-export const resolveBankCode = async (
-  _gateway: Gateway,
-  bankName: string
-): Promise<string | null> => {
-  // Paystack publishes the NIP bank list, and is also the gateway we create the
-  // subaccount at, so one key covers both. Without PAYSTACK_SECRET_KEY there is
-  // no lookup and the caller must supply a code another way.
+/** Resolve a Nigerian bank name to the code Paystack expects. */
+export const resolveBankCode = async (bankName: string): Promise<string | null> => {
   const key = Deno.env.get("PAYSTACK_SECRET_KEY");
   if (!key) return null;
   const banks = await fetchNigerianBanks(key);

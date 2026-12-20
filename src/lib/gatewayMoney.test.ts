@@ -2,112 +2,130 @@ import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
-  GATEWAYS, PAYSTACK, PLATFORM_FEE_RATE,
-  rateFeeKobo, gatewayFeeKobo, grossUpKobo, quoteCheckout, selectGateway,
+  SUBACCOUNT_PERCENTAGE_CHARGE,
+  DVA_FEE_CAP_KOBO,
+  dvaFeeKobo,
+  mainAccountShareKobo,
+  schoolSettledKobo,
+  grossUpDvaKobo,
+  quoteCheckout,
+  selectGateway,
 } from "./gatewayMoney";
-import { paystackFeeKobo, grossUpKobo as legacyGrossUp } from "./paystackFees";
 
-const NGN = (n: number) => n * 100;
+const NGN = (n: number) => Math.round(n * 100);
 
-describe("Paystack rates are unchanged from the live implementation", () => {
-  // Paystack is the only gateway. Its maths must still match what production
-  // charged before and during the Squad episode, or historic rows stop
-  // reconciling against what the school actually banked.
-  it("matches paystackFees.paystackFeeKobo", () => {
-    for (const amt of [NGN(100), NGN(2_499), NGN(2_500), NGN(50_000), NGN(200_000), NGN(5_000_000)]) {
-      expect(gatewayFeeKobo(PAYSTACK, amt)).toBe(paystackFeeKobo(amt));
+describe("Paystack DVA rates (1% capped at ₦300)", () => {
+  it("charges 1% below ₦30,000 and caps at ₦300 at/above ₦30,000", () => {
+    expect(dvaFeeKobo(0)).toBe(0);
+    expect(dvaFeeKobo(NGN(1_000))).toBe(NGN(10));
+    expect(dvaFeeKobo(NGN(10_000))).toBe(NGN(100));
+    expect(dvaFeeKobo(NGN(29_999))).toBe(Math.ceil(0.01 * NGN(29_999)));
+    expect(dvaFeeKobo(NGN(30_000))).toBe(DVA_FEE_CAP_KOBO);
+    expect(dvaFeeKobo(NGN(500_000))).toBe(DVA_FEE_CAP_KOBO);
+  });
+});
+
+describe("grossUpDvaKobo — school gets 100%, whole Naira, platform never loses money", () => {
+  const sweep: number[] = [];
+  for (let n = 1; n <= 3_000; n += 1) sweep.push(NGN(n));
+  for (let n = 3_100; n <= 500_000; n += 500) sweep.push(NGN(n));
+  sweep.push(NGN(1_000_000), NGN(5_000_000));
+
+  it("returns 0 for non-positive base", () => {
+    expect(grossUpDvaKobo(0)).toBe(0);
+    expect(grossUpDvaKobo(-500)).toBe(0);
+  });
+
+  it("always produces a whole-Naira transfer total that settles >= baseKobo and is minimal", () => {
+    for (const base of sweep) {
+      const total = grossUpDvaKobo(base);
+      expect(total % 100).toBe(0);
+      expect(schoolSettledKobo(total)).toBeGreaterThanOrEqual(base);
+      // One Naira less must NOT settle the full base fee — parent never overpays.
+      expect(schoolSettledKobo(total - 100)).toBeLessThan(base);
     }
   });
 
-  it("matches paystackFees.grossUpKobo", () => {
-    for (const target of [NGN(1_000), NGN(2_500), NGN(50_000), NGN(500_000), NGN(3_000_000)]) {
-      expect(grossUpKobo(PAYSTACK, target)).toBe(legacyGrossUp(target));
+  it("main account's 1.48% share ALWAYS covers Paystack's DVA fee (never negative)", () => {
+    for (const base of sweep) {
+      const total = grossUpDvaKobo(base);
+      expect(mainAccountShareKobo(total)).toBeGreaterThanOrEqual(dvaFeeKobo(total));
+    }
+  });
+
+  it("keeps parent surcharge at ~1.50%–1.52% for real school fees (₦2,500+)", () => {
+    for (const baseNGN of [2_500, 5_000, 10_000, 25_000, 30_000, 50_000, 100_000, 500_000]) {
+      const q = quoteCheckout(baseNGN);
+      const pct = (q.chargeKobo / q.baseKobo) * 100;
+      expect(pct).toBeGreaterThanOrEqual(1.5);
+      expect(pct).toBeLessThanOrEqual(1.525);
     }
   });
 });
 
-describe("grossUpKobo — the school is never short-changed", () => {
-  const targets = [
-    NGN(500), NGN(2_499), NGN(2_500), NGN(2_501), NGN(10_000),
-    NGN(50_000), NGN(125_000), NGN(250_000), NGN(1_000_000), NGN(9_999_999),
-  ];
+describe("quoteCheckout — worked examples and accounting invariants", () => {
+  it("uses 1.48% subaccount percentage_charge", () => {
+    expect(SUBACCOUNT_PERCENTAGE_CHARGE).toBe(1.48);
+  });
 
-  for (const g of Object.values(GATEWAYS)) {
-    it(`${g.label}: settles at least the target, and is minimal`, () => {
-      for (const target of targets) {
-        const total = grossUpKobo(g, target);
-        const settled = total - gatewayFeeKobo(g, total);
-        expect(settled).toBeGreaterThanOrEqual(target);
-        // One kobo less must NOT be enough — so the parent never overpays.
-        expect(total - 1 - gatewayFeeKobo(g, total - 1)).toBeLessThan(target);
-      }
+  it("matches hand-verified whole-Naira transfer totals", () => {
+    expect(quoteCheckout(5_000)).toMatchObject({
+      gateway: "paystack_dva",
+      baseKobo: NGN(5_000),
+      totalKobo: NGN(5_076),
+      chargeKobo: NGN(76),
     });
-  }
-
-  it("uses the DEAREST channel, so a cheaper one can only leave a surplus", () => {
-    // The parent picks their channel at the gateway's checkout, after we have
-    // fixed the amount. Pricing on anything but the worst case would let a
-    // card payment under-settle the school.
-    const twoChannel = {
-      id: "paystack" as const,
-      label: "test",
-      channels: [
-        { percent: 0.0025, flat: 0, cap: 100_000 },
-        { percent: 0.012, flat: 0, cap: 150_000 },
-      ],
-    };
-    expect(gatewayFeeKobo(twoChannel, NGN(100_000))).toBe(NGN(1_200));
+    expect(quoteCheckout(10_000)).toMatchObject({
+      baseKobo: NGN(10_000),
+      totalKobo: NGN(10_151),
+      chargeKobo: NGN(151),
+    });
+    expect(quoteCheckout(50_000)).toMatchObject({
+      baseKobo: NGN(50_000),
+      totalKobo: NGN(50_752),
+      chargeKobo: NGN(752),
+      processingFeeKobo: DVA_FEE_CAP_KOBO,
+    });
+    expect(quoteCheckout(100_000)).toMatchObject({
+      baseKobo: NGN(100_000),
+      totalKobo: NGN(101_503),
+      chargeKobo: NGN(1_503),
+      processingFeeKobo: DVA_FEE_CAP_KOBO,
+    });
   });
 
-  it("returns 0 for a zero target", () => {
-    expect(grossUpKobo(PAYSTACK, 0)).toBe(0);
-  });
-});
-
-describe("quoteCheckout", () => {
-  it("school gets the exact fee; parent covers platform + gateway", () => {
-    const q = quoteCheckout(50_000);
-    expect(q.gateway).toBe("paystack");
-    expect(q.baseKobo).toBe(NGN(50_000));
-    expect(q.platformKobo).toBe(NGN(500)); // 1%
-    expect(q.targetKobo).toBe(NGN(50_500));
-    expect(q.totalKobo - q.processingFeeKobo).toBe(q.targetKobo);
-    expect(q.totalKobo).toBeGreaterThan(q.targetKobo);
+  it("splits every kobo cleanly: school + platform + Paystack === total", () => {
+    for (const fee of [100, 1_000, 5_000, 25_000, 50_000, 100_000, 300_000]) {
+      const q = quoteCheckout(fee);
+      expect(schoolSettledKobo(q.totalKobo) + q.platformKobo + q.processingFeeKobo).toBe(
+        q.totalKobo
+      );
+      expect(q.baseKobo + q.chargeKobo).toBe(q.totalKobo);
+    }
   });
 
-  it("can be pinned to a specific gateway, for when routing changes", () => {
-    expect(quoteCheckout(50_000, PLATFORM_FEE_RATE, "paystack").gateway).toBe("paystack");
-  });
-
-  it("charges the parent Paystack's real fee on top of fee + 1%", () => {
-    // ₦50,000 fee -> ₦500 platform -> ₦50,500 must clear Paystack.
-    const q = quoteCheckout(50_000);
-    expect(q.processingFeeKobo).toBe(gatewayFeeKobo(PAYSTACK, q.totalKobo));
-    expect(q.totalKobo - gatewayFeeKobo(PAYSTACK, q.totalKobo)).toBeGreaterThanOrEqual(q.targetKobo);
-  });
-
-  it("a sub-naira fee rounds to nothing and is caught by the caller", () => {
-    expect(quoteCheckout(0).totalKobo).toBe(0);
+  it("returns all zeros for zero base", () => {
+    expect(quoteCheckout(0)).toEqual({
+      gateway: "paystack_dva",
+      baseKobo: 0,
+      chargeKobo: 0,
+      platformKobo: 0,
+      targetKobo: 0,
+      totalKobo: 0,
+      processingFeeKobo: 0,
+    });
   });
 });
 
 describe("selectGateway", () => {
-  it("routes everything to Paystack", () => {
-    for (const fee of [NGN(500), NGN(50_000), NGN(500_000), NGN(5_000_000)]) {
-      expect(selectGateway(fee)).toBe("paystack");
-    }
-  });
-
-  it("only ever returns a gateway we have an implementation for", () => {
-    for (const fee of [NGN(1), NGN(1_000_000)]) {
-      expect(GATEWAYS[selectGateway(fee)]).toBeDefined();
+  it("routes everything to paystack_dva", () => {
+    for (const fee of [NGN(500), NGN(50_000), NGN(500_000)]) {
+      expect(selectGateway(fee)).toBe("paystack_dva");
     }
   });
 });
 
 describe("the Deno mirror stays in sync", () => {
-  // Edge functions can't import from src/. If these drift, the amount a parent
-  // is charged and the amount they're credited stop agreeing.
   const stripHeader = (s: string) => s.replace(/^(\/\/.*\n|\s*\n)+/, "").trim();
 
   it("has identical logic to src/lib/gatewayMoney.ts", () => {
