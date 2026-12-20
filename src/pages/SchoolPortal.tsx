@@ -96,6 +96,7 @@ const SchoolPortal = () => {
           term: student.term,
           session: student.session,
           school_id: student.school_id,
+          parent_phone: student.parent_phone ?? null,
         },
         data.feeItems || [],
         data.payments || [],

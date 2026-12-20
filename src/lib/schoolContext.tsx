@@ -45,6 +45,9 @@ interface PaymentRecord {
   status?: string | null;
   /** Why it did not complete, in words the payer can act on. */
   failure_reason?: string | null;
+  /** Gross amount transferred by the parent (incl. service/transfer charge), in kobo. */
+  expected_total_kobo?: number | null;
+  gateway?: string | null;
 }
 
 // The student session is an opaque bearer token issued by student-auth, with a

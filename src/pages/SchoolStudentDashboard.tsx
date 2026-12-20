@@ -65,7 +65,7 @@ const SchoolStudentDashboard = () => {
   const [phoneError, setPhoneError] = useState<string | null>(null);
   const [activeTransfer, setActiveTransfer] = useState<ActiveDvaTransfer | null>(null);
   const [checkingTransfer, setCheckingTransfer] = useState(false);
-  const [copiedField, setCopiedField] = useState<"account" | "amount" | null>(null);
+  const [copiedField, setCopiedField] = useState<"account" | "amount" | "card-account" | "card-amount" | null>(null);
 
   // Change-password dialog
   const [changePwOpen, setChangePwOpen] = useState(false);
@@ -332,6 +332,10 @@ const SchoolStudentDashboard = () => {
   const serviceCharge = breakdown.chargeKobo / 100;
   const paymentTotal = breakdown.totalKobo / 100;
 
+  const fullClearQuote = useMemo(() => quoteCheckout(totalOwing), [totalOwing]);
+  const fullClearTotal = fullClearQuote.totalKobo / 100;
+  const fullClearCharge = fullClearQuote.chargeKobo / 100;
+
   const needsParentPhone = !virtualAccount && !student?.parent_phone;
 
   const openPaymentModal = () => {
@@ -343,11 +347,11 @@ const SchoolStudentDashboard = () => {
     setPaymentOpen(true);
   };
 
-  const copyValue = async (text: string, field: "account" | "amount") => {
+  const copyValue = async (text: string, field: "account" | "amount" | "card-account" | "card-amount") => {
     try {
       await navigator.clipboard?.writeText(text);
       setCopiedField(field);
-      toast.success(field === "account" ? "Account number copied" : "Amount copied");
+      toast.success(field.endsWith("account") ? "Account number copied" : "Amount copied");
       setTimeout(() => setCopiedField((prev) => (prev === field ? null : prev)), 2000);
     } catch {
       toast.error("Could not copy automatically — please copy the digits shown.");
@@ -550,6 +554,98 @@ const SchoolStudentDashboard = () => {
           </Card>
         )}
 
+        {/* Permanent Paystack-Titan DVA card — shown once provisioned so parents
+            can save their child's account in their bank app AND always see the
+            exact transfer total including the 1.5% charge. */}
+        {virtualAccount && (
+          <Card className="border-primary/25 bg-primary/[0.03]">
+            <CardHeader className="pb-3">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <CardTitle className="text-lg flex items-center gap-2">
+                  <Building2 className="w-5 h-5 text-primary" />
+                  Your Permanent Transfer Account
+                </CardTitle>
+                <Badge variant="outline" className="border-primary/30 text-primary bg-primary/10 text-xs">
+                  Reusable
+                </Badge>
+              </div>
+              <p className="text-sm text-muted-foreground">
+                Save this account in your bank app to pay fees for {student.name} anytime without logging in.
+              </p>
+            </CardHeader>
+            <CardContent className="pt-0 space-y-3">
+              <div className="rounded-lg border bg-card p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2 text-sm">
+                  <span className="text-muted-foreground">Bank Name</span>
+                  <span className="font-semibold">{virtualAccount.bank_name}</span>
+                </div>
+                <div className="flex items-center justify-between gap-2 border-t pt-2.5">
+                  <div>
+                    <p className="text-xs text-muted-foreground">Account Number</p>
+                    <p className="text-xl font-mono font-bold tracking-wider">
+                      {virtualAccount.account_number}
+                    </p>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="gap-1.5 shrink-0"
+                    onClick={() => copyValue(virtualAccount.account_number, "card-account")}
+                  >
+                    {copiedField === "card-account" ? (
+                      <><Check className="w-3.5 h-3.5 text-primary" /> Copied</>
+                    ) : (
+                      <><Copy className="w-3.5 h-3.5" /> Copy</>
+                    )}
+                  </Button>
+                </div>
+                {virtualAccount.account_name && (
+                  <div className="flex items-center justify-between gap-2 border-t pt-2.5 text-xs">
+                    <span className="text-muted-foreground">Account Name</span>
+                    <span className="font-medium text-right">{virtualAccount.account_name}</span>
+                  </div>
+                )}
+              </div>
+
+              {totalOwing > 0 && (
+                <div className="rounded-lg border border-primary/25 bg-primary/5 p-3 flex items-center justify-between gap-3 flex-wrap">
+                  <div className="min-w-0">
+                    <p className="text-xs text-muted-foreground">
+                      To clear all owing fees ({formatNaira(totalOwing)}) in one transfer, send:
+                    </p>
+                    <p className="text-lg font-bold text-primary mt-0.5">
+                      {formatNaira(fullClearTotal)}{" "}
+                      <span className="text-xs font-normal text-muted-foreground">
+                        (includes {formatNaira(fullClearCharge)} ~1.5% service charge)
+                      </span>
+                    </p>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="gap-1.5 shrink-0"
+                    onClick={() => copyValue(String(fullClearTotal), "card-amount")}
+                  >
+                    {copiedField === "card-amount" ? (
+                      <><Check className="w-3.5 h-3.5 text-primary" /> Copied</>
+                    ) : (
+                      <><Copy className="w-3.5 h-3.5" /> Copy amount</>
+                    )}
+                  </Button>
+                </div>
+              )}
+
+              <p className="text-xs text-muted-foreground leading-relaxed">
+                Always add ~1.5% when transferring directly from your bank app. If you transfer the
+                base fee only, the 1.5% service &amp; transfer charge is deducted and the small
+                remaining balance stays on your account until cleared.
+              </p>
+            </CardContent>
+          </Card>
+        )}
+
         <Card>
           <CardHeader>
             <CardTitle className="text-lg">
@@ -642,19 +738,33 @@ const SchoolStudentDashboard = () => {
                     // only for money that actually arrived.
                     const settled = isSettledPayment(p);
                     const isPending = p.status === "pending";
+                    const creditedNGN = Number(p.amount || 0);
+                    const grossNGN =
+                      p.expected_total_kobo && Number(p.expected_total_kobo) > 0
+                        ? Number(p.expected_total_kobo) / 100
+                        : null;
+                    const chargeNGN =
+                      grossNGN !== null && grossNGN > creditedNGN + 0.005
+                        ? Math.round((grossNGN - creditedNGN) * 100) / 100
+                        : null;
                     return (
                       <TableRow key={p.id} className={settled ? "" : "text-muted-foreground"}>
                         <TableCell>{p.date ? new Date(p.date).toLocaleDateString("en-NG") : "—"}</TableCell>
                         <TableCell className="font-mono text-xs">{p.reference || "—"}</TableCell>
                         <TableCell className="text-xs">
                           {displayItems.filter(Boolean).join(", ")}
+                          {settled && chargeNGN !== null && grossNGN !== null && (
+                            <p className="mt-1 text-[11px] leading-snug text-muted-foreground">
+                              Transferred {formatNaira(grossNGN)} &middot; {formatNaira(chargeNGN)} service charge &middot; {formatNaira(creditedNGN)} credited
+                            </p>
+                          )}
                           {!settled && p.failure_reason && (
                             <p className="mt-1 text-[11px] leading-snug text-destructive">
                               {p.failure_reason}
                             </p>
                           )}
                         </TableCell>
-                        <TableCell className="text-right font-medium">{formatNaira(Number(p.amount || 0))}</TableCell>
+                        <TableCell className="text-right font-medium">{formatNaira(creditedNGN)}</TableCell>
                         <TableCell className="text-right">
                           <Badge variant={settled ? "secondary" : "outline"} className="text-[11px]">
                             {settled ? "Paid" : isPending ? "Processing" : "Not paid"}

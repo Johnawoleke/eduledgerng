@@ -83,6 +83,54 @@ test.describe("Student payment flow", () => {
     const feePayments = created!.body.fee_payments as { fee_item_id: string; amount: number }[];
     expect(feePayments).toEqual([{ fee_item_id: "fee-tuition", amount: 5000 }]);
   });
+
+  test("shows permanent DVA card with 1.5% total and sent-vs-credited charge breakdown on history & receipt", async ({ page }) => {
+    await mockSupabase(page);
+    await page.route(/\/functions\/v1\/student-auth/, async (route) => {
+      const body = {
+        ...studentAuthResponse,
+        virtual_account: {
+          bank_name: "Paystack-Titan",
+          account_number: "9652872022",
+          account_name: "EDULEDGERNG/ADA TEST",
+        },
+        payments: [
+          {
+            id: "pay-direct-1",
+            reference: "T-DIRECT-5000",
+            date: "2026-12-20T10:00:00.000Z",
+            method: "Bank Transfer (DVA)",
+            gateway: "paystack_dva",
+            status: "success",
+            amount: 4926,
+            expected_total_kobo: 500000,
+            items: ["fee-tuition|Tuition|4926"],
+            session_id: "sess-1",
+            term_id: "term-1",
+          },
+        ],
+      };
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+    });
+
+    await login(page);
+
+    // #3: Permanent DVA card with exact transfer total including 1.5%
+    await expect(page.getByText("Your Permanent Transfer Account")).toBeVisible();
+    await expect(page.getByText("9652872022")).toBeVisible();
+    await expect(page.getByText(/₦5,076/)).toBeVisible();
+    await expect(page.getByText(/includes ₦76 ~1\.5% service charge/i)).toBeVisible();
+
+    // #2: Sent vs credited breakdown on the payment history row
+    await expect(page.getByText(/Transferred ₦5,000.*₦74 service charge.*₦4,926 credited/)).toBeVisible();
+
+    // #2 on the Receipt page too
+    await page.getByRole("button", { name: /View/i }).click();
+    await expect(page.getByText("Total Transferred")).toBeVisible();
+    await expect(page.getByText("Credited to School Fees")).toBeVisible();
+    await expect(page.getByText("₦5,000", { exact: true }).first()).toBeVisible();
+    await expect(page.getByText("₦4,926", { exact: true }).first()).toBeVisible();
+  });
 });
 
 test.describe("Student self-service password change", () => {

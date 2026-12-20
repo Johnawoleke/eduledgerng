@@ -21,6 +21,8 @@ interface ReceiptData {
   date: string;
   method: string;
   totalPaid: number;
+  totalTransferred?: number;
+  serviceCharge?: number;
   items: ReceiptItem[];
   feesSummary?: {
     totalFees: number;
@@ -162,11 +164,32 @@ export const generateReceiptPdf = (data: ReceiptData) => {
   doc.line(margin, y, pageW - margin, y);
   y += 7;
 
-  // Total paid
+  // Transfer vs credited breakdown when service charge was recorded
+  if (
+    data.totalTransferred !== undefined &&
+    data.serviceCharge !== undefined &&
+    data.serviceCharge > 0
+  ) {
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(9);
+    doc.setTextColor(...gray);
+    doc.text("Total Transferred", margin + 2, y);
+    doc.setTextColor(...dark);
+    doc.text(formatNaira(data.totalTransferred), pageW - margin - 2, y, { align: "right" });
+    y += 5;
+
+    doc.setTextColor(...gray);
+    doc.text("Service & Transfer Charge (~1.5%)", margin + 2, y);
+    doc.setTextColor(...dark);
+    doc.text(`- ${formatNaira(data.serviceCharge)}`, pageW - margin - 2, y, { align: "right" });
+    y += 6;
+  }
+
+  // Total credited
   doc.setFont("helvetica", "bold");
   doc.setFontSize(13);
   doc.setTextColor(...dark);
-  doc.text("Total Paid", margin, y);
+  doc.text(data.serviceCharge ? "Credited to Fees" : "Total Paid", margin, y);
   doc.setTextColor(...green);
   doc.text(formatNaira(data.totalPaid), pageW - margin, y, { align: "right" });
   y += 10;

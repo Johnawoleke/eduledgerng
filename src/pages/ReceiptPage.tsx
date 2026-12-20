@@ -37,6 +37,15 @@ const ReceiptPage = () => {
   }
 
   const transactionItems = parsePaymentItems(payment.items);
+  const creditedAmount = Number(payment.amount || 0);
+  const grossTransferred =
+    payment.expected_total_kobo && Number(payment.expected_total_kobo) > 0
+      ? Number(payment.expected_total_kobo) / 100
+      : null;
+  const serviceCharge =
+    grossTransferred !== null && grossTransferred > creditedAmount + 0.005
+      ? Math.round((grossTransferred - creditedAmount) * 100) / 100
+      : null;
 
   const totalFees = feeItems.reduce((s, f) => s + Number(f.amount), 0);
   const totalPaid = feeItems.reduce((s, f) => s + Number(f.paid), 0);
@@ -66,7 +75,9 @@ const ReceiptPage = () => {
             reference: payment.reference,
             date: payment.date,
             method: payment.method,
-            totalPaid: Number(payment.amount),
+            totalPaid: creditedAmount,
+            totalTransferred: grossTransferred ?? undefined,
+            serviceCharge: serviceCharge ?? undefined,
             items: transactionItems,
             feesSummary: { totalFees, totalPaid, totalOutstanding },
           })} className="gap-2">
@@ -127,10 +138,28 @@ const ReceiptPage = () => {
 
             <Separator />
 
-            <div className="flex items-center justify-between">
-              <p className="text-lg font-bold">Amount Paid</p>
-              <p className="text-2xl font-bold text-primary">{formatNaira(Number(payment.amount))}</p>
-            </div>
+            {serviceCharge !== null && grossTransferred !== null ? (
+              <div className="space-y-1.5 text-sm">
+                <div className="flex items-center justify-between">
+                  <span className="text-muted-foreground">Total Transferred</span>
+                  <span className="font-medium">{formatNaira(grossTransferred)}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-muted-foreground">Service &amp; Transfer Charge (~1.5%)</span>
+                  <span className="font-medium">&minus; {formatNaira(serviceCharge)}</span>
+                </div>
+                <Separator className="my-1" />
+                <div className="flex items-center justify-between pt-1">
+                  <p className="text-lg font-bold">Credited to School Fees</p>
+                  <p className="text-2xl font-bold text-primary">{formatNaira(creditedAmount)}</p>
+                </div>
+              </div>
+            ) : (
+              <div className="flex items-center justify-between">
+                <p className="text-lg font-bold">Amount Paid</p>
+                <p className="text-2xl font-bold text-primary">{formatNaira(creditedAmount)}</p>
+              </div>
+            )}
 
             <Separator />
 
